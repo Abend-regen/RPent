@@ -268,6 +268,7 @@ For topologies that aggregate simulator pools across multiple hosts or collocate
 | **Single-GPU Vulkan `VkResult: ERROR_DEVICE_LOST` (`EXIT=139`)** | A GPU with a wedged Vulkan driver state can still pass CUDA/NCCL/EGL checks while crashing every `SimulationApp` launch. | Pre-flight all 8 GPUs with simultaneous `SimulationApp` checks; keep Vulkan-faulty nodes on pure CUDA RL and assign only 8/8 Vulkan-healthy nodes to IsaacSim pools. |
 | **Dedicated 5-Env simulator node OOMs when oversubscribing IsaacSim workers** | Each active IsaacSim worker (`robodojo` / `robolab`) peaks at `~11.5–12.5 GiB` VRAM. | Cap IsaacSim at `4` workers/GPU (`16 RoboDojo + 16 RoboLab` staggered across 8× 80 GB GPUs) alongside `40 LIBERO + 40 MetaWorld + 32 RoboTwin + 8 SAM3` (`~58–65 GiB / 81.5 GiB` peak). |
 | **RoboLab `WhiteMugInCenterOfTableTask` crashes on open with `AttributeError: ... has no attribute 'bowl'`** | Upstream RoboLab declares `bowl` / `banana` in `contact_object_list` even though `objects_around_table.usda` lacks those scene prims. | `_install_contact_object_guard()` in `robots/robolab/episode_server.py` wraps `create_contact_sensors` before task registration and filters out phantom `contact_object_list` names absent from `env_cfg.scene`. |
+| **RoboPaint `submit_painting()` crashes 80-GPU RL with `Expected a finite terminal RoboPaint reward in [0, 1], found None`** | Under heavy multi-env load, Unity teardown inside `LocalRoboPaintEnv._settle()` can time out (`RuntimeError: 1 Unity processes did not exit`) after setting `episode_ended=True` and before scoring, previously bypassing `except RoboPaintError` and returning HTTP `200` with `done=True, reward=None`. | Fixed in `robots/rl/envs/robopaint.py` & `robots/rl/pool/worker.py`: extended `SIGKILL` reap grace to `10s`, wrapped `_close_player()` / unexpected `_step()` exceptions as retryable `RoboPaintError` (`unity_close` / `unity_runtime`) latching `infrastructure_error`, and added a hard `WorkerInfrastructureError` guard in `worker.py` forbidding any `done=True` receipt without a settled `reward` (returns HTTP `503` so `SimPoolManager` recycles the worker and RLinf retries/discards cleanly). |
 | **`httpx.ReadTimeout` in `robots/rl/rollout.py` under heavy 27B thinking concurrency** | Large thinking models (`max_tokens=16384`) serving 10+ concurrent multimodal turns can exceed the default `600s` client timeout. | Increase `--request-timeout-s` (e.g., `1200`–`3600`) and inspect `<ep_dir>/outcome.json` or logs to separate LLM latency from simulator pool errors. |
 
 ### 2. Multi-Node & Cross-Cluster Transport Pitfalls
@@ -423,6 +424,13 @@ On the 4090 D Unity worktable, the native `1024×725` canvas covered X `29.71–
 Flange Z of `9.0 cm` produced a fine line. At `6.5–7.0 cm`, complete strokes measured `2.44–2.77 cm` wide. Contact protection triggered when the `6.0 cm` descent reached `6.01 cm`. The v2 prompt uses `6.4–7.0 cm` for wide fills, prescribes `16.0 cm` for travel, and tells the model to recover by lifting vertically `2.0 cm` at the measured X and Y. The scene's `7.8 cm` table-height field is a medium-stroke flange reference.
 
 The prompt asks the model to plan only the next one or two stroke batches each turn and keep its reasoning short.
+
+## Real Franka Zero-Shot Deployment (`harness-v2-rl`)
+
+Deploy the `Qwen3.8-27B` Base, `global_step_60`, or `global_step_120` checkpoints zero-shot onto physical single-arm or dual-arm Franka FR3 + Robotiq 2F-85 robots via RPent's hardware RPC stack (`robots.dual_franka.env_server` / `robots.franka.env_server`) using the exact single-tool-per-turn RL workflow (`max_turns=40`):
+
+- **Full Deployment, Calibration & Troubleshooting Guide**: [`robots/rl/REAL_FRANKA_GUIDE.md`](REAL_FRANKA_GUIDE.md)
+- **Sanitized Launcher & SGLang TP=4 Scripts**: [`tools/rl/real_franka/`](../../tools/rl/real_franka/README.md) (`launch_sglang_tp4.sh`, `start_env_server.sh`, `check_status.sh`, `reset_robot.sh`, `run_eval.sh` with `--max-response-tokens` CLI override — defaults to `16384` for Base, `8192` for RL checkpoints)
 
 ## Unit Tests
 
