@@ -26,7 +26,15 @@ from typing import TYPE_CHECKING, Literal
 import numpy as np
 import yaml
 from PIL import Image
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    FiniteFloat,
+    PositiveInt,
+    field_validator,
+    model_validator,
+)
 from scipy.spatial.transform import Rotation
 
 if TYPE_CHECKING:
@@ -44,7 +52,7 @@ class ArmConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
     endpoint: str
     table_from_base: list[list[float]]
-    home_joints_rad: list[float] | None = Field(
+    home_joints_rad: list[FiniteFloat] | None = Field(
         default=None, min_length=6, max_length=6
     )
 
@@ -61,7 +69,7 @@ class CameraConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
     serial: str = Field(min_length=1)
-    size: tuple[int, int]
+    size: tuple[PositiveInt, PositiveInt]
     parent_from_camera: list[list[float]]
 
     @field_validator("parent_from_camera")
@@ -301,9 +309,7 @@ def _calibrated_observation(sample: dict, config: ArxConfig) -> Observation:
             or view["rgb"].shape != (h, w, 3)
             or view["depth_m"].shape != (h, w)
         ):
-            raise ValueError(
-                f"{name}: RGB-D does not match its calibrated camera profile"
-            )
+            raise ValueError(f"{name}: RGB-D serial or size differs from calibration")
         intr = view["intrinsics"]
         if (
             not np.isfinite([intr[k] for k in ("fx", "fy", "cx", "cy")]).all()

@@ -101,7 +101,12 @@ class Arx5EnvClient:
                 timeout_s=95 if name == "move_joint_home" else 40,
                 **params,
             )
+        except KeyboardInterrupt:
+            stop()
+            self._uncertain = True
+            raise
         except (OSError, RpcError) as exc:
+            stop()
             result = {
                 "status": "execution_unknown",
                 "command_sent": None,

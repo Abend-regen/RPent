@@ -571,6 +571,19 @@ class RecordedPerception:
         center = np.median(points, axis=0) if len(points) else None
         return points, center
 
+    def _mask_surface_sample(
+        self,
+        samples: np.ndarray,
+        metadata: dict[str, Any],
+        z_range_m: list[float] | None = None,
+    ) -> tuple[np.ndarray, np.ndarray | None]:
+        """Allow mask-specific geometry without changing pixel or box measurements."""
+        return self._surface_sample(samples, z_range_m)
+
+    def _mask_metadata(self, cap: CameraCapture, mask: np.ndarray) -> dict[str, Any]:
+        """Expose sensor-specific quality information for the original region."""
+        return {}
+
     def _frame_metadata(self, step: int, camera: str) -> dict[str, Any]:
         snap = self._steps[step]
         return {
@@ -652,9 +665,7 @@ class RecordedPerception:
                 data["error"] = {"type": type(error).__name__, "message": str(error)}
             if result is not None and result.mask is not None:
                 mask_name = f"{name}-mask.png"
-                self._save_artifact(
-                    mask_name, result.mask.astype(np.uint8) * 255, step
-                )
+                self._save_artifact(mask_name, result.mask.astype(np.uint8) * 255, step)
                 data.update(mask=mask_name, mask_shape=list(result.mask.shape))
             if result is not None and result.found:
                 data["category"] = "detected"
@@ -816,7 +827,10 @@ class RecordedPerception:
                 if s2r is not None and s2r.mask_erode_px > 0
                 else mask
             )
-            points, center = self._surface_sample(cap.sample_mask(query_mask))
+            data.update(self._mask_metadata(cap, mask))
+            points, center = self._mask_surface_sample(
+                cap.sample_mask(query_mask), data
+            )
             surface = geometry.surface_geometry(points, center=center)
             if surface is None:
                 data.update(
@@ -902,9 +916,13 @@ class RecordedPerception:
             r0, c0, r1, c1 = map_box(box, displayed, native_shape)
             samples = cap.sample_box(r0, c0, r1, c1)
         else:
+            metadata.update(self._mask_metadata(cap, mask))
             samples = cap.sample_mask(mask)
 
-        points, center = self._surface_sample(samples, z_range_m)
+        if pixel is None and box is None:
+            points, center = self._mask_surface_sample(samples, metadata, z_range_m)
+        else:
+            points, center = self._surface_sample(samples, z_range_m)
         needed = 1 if pixel is not None else MIN_REGION_POINTS
         if center is None or len(points) < needed:
             return _error(f"insufficient depth: {len(points)} valid points", **metadata)
@@ -1153,7 +1171,10 @@ class RecordedPerception:
                 )
                 samples = cap.sample_box(r0, c0, r1, c1)
             else:
-                samples = cap.sample_mask(job["mask"])
+                job["metadata"].update(self._mask_metadata(cap, job["mask"]))
+                return self._mask_surface_sample(
+                    cap.sample_mask(job["mask"]), job["metadata"], job["z_range_m"]
+                )
             return self._surface_sample(samples, job["z_range_m"])
 
         for job in bp_jobs:
