@@ -1,0 +1,175 @@
+{
+  "schema_version": 1,
+  "tier": "tier1",
+  "generated_at": "2026-12-13T16:47:06.926313+00:00",
+  "seed": 20261209,
+  "total_episodes": 1940,
+  "zero_train_overlap_verified": true,
+  "benchmarks": {
+    "liberopro": {
+      "file": "liberopro_980.jsonl",
+      "count": 980,
+      "sha256": "238d4f2372030c8aabddb279cfb1a3ff385c1d5a20cce41e9a265c5a0e429c5d",
+      "source": "liberopro_benchmark",
+      "seeds": [
+        40,
+        41,
+        42,
+        43,
+        44
+      ],
+      "unique_valid_tasks": 196,
+      "skipped_empty_tasks": [
+        [
+          "libero_spatial_task",
+          3
+        ],
+        [
+          "libero_spatial_task",
+          7
+        ],
+        [
+          "libero_10_task",
+          2
+        ],
+        [
+          "libero_10_object",
+          4
+        ]
+      ],
+      "by_perturbation": {
+        "base": 200,
+        "lan": 200,
+        "object": 195,
+        "swap": 200,
+        "task": 185
+      },
+      "by_suite_family": {
+        "libero_10": 240,
+        "libero_goal": 250,
+        "libero_object": 250,
+        "libero_spatial": 240
+      },
+      "by_suite": {
+        "libero_10": 50,
+        "libero_10_lan": 50,
+        "libero_10_object": 45,
+        "libero_10_swap": 50,
+        "libero_10_task": 45,
+        "libero_goal": 50,
+        "libero_goal_lan": 50,
+        "libero_goal_object": 50,
+        "libero_goal_swap": 50,
+        "libero_goal_task": 50,
+        "libero_object": 50,
+        "libero_object_lan": 50,
+        "libero_object_object": 50,
+        "libero_object_swap": 50,
+        "libero_object_task": 50,
+        "libero_spatial": 50,
+        "libero_spatial_lan": 50,
+        "libero_spatial_object": 50,
+        "libero_spatial_swap": 50,
+        "libero_spatial_task": 40
+      },
+      "train_overlap_checks": {
+        "data/libero/stage1_train.jsonl": 0,
+        "data/libero/stage23_train.jsonl": 0
+      }
+    },
+    "robotwin": {
+      "file": "robotwin_250.jsonl",
+      "count": 250,
+      "sha256": "6dd0897c989a38e35192cc528850b9e0591a65ff0e269a8fd5e43de44a339807",
+      "source": "robots/robotwin/eval/demo_randomized.json",
+      "num_tasks": 50,
+      "seeds_per_task": 5,
+      "min_eval_seed": 100000,
+      "max_train_seed": 1133,
+      "train_overlap_checks": {
+        "data/robotwin/train.jsonl": 0
+      }
+    },
+    "robolab": {
+      "file": "robolab_240.jsonl",
+      "count": 240,
+      "sha256": "8007ad063f930d95481505df30cd5de1cbbc38410b60235f16f045c7e389002d",
+      "source": "robots/robolab/task_catalog.json",
+      "num_tasks": 120,
+      "seeds": [
+        1000,
+        1001
+      ],
+      "by_difficulty_episodes": {
+        "complex": 34,
+        "moderate": 78,
+        "simple": 128
+      },
+      "by_difficulty_tasks": {
+        "complex": 17,
+        "moderate": 39,
+        "simple": 64
+      },
+      "train_overlap_checks": {
+        "data/robolab/train.jsonl": 0
+      }
+    },
+    "robodojo": {
+      "file": "robodojo_270.jsonl",
+      "count": 270,
+      "sha256": "837e3ce405a0724b39c1c292cbd3267c566a04717cf27917019f83bf9a867639",
+      "source": "/dev/shm/rpent_eval/assets/robodojo/Assets/Eval_Layout/RoboDojo/arx_x5/0",
+      "num_task_settings": 54,
+      "num_official_tasks": 42,
+      "seed": 0,
+      "layouts": [
+        0,
+        1,
+        2,
+        3,
+        4
+      ],
+      "random": false,
+      "by_dimension_episodes": {
+        "Generalization": 120,
+        "Long-Horizon": 40,
+        "Memory": 30,
+        "Open": 40,
+        "Precision": 40
+      },
+      "zero_shot_ood_note": "RoboDojo is excluded from all Stage 1/2/3 RL training configs (100% zero-shot OOD)."
+    },
+    "robouniverse": {
+      "file": "robouniverse_200.jsonl",
+      "count": 200,
+      "sha256": "103c57e41d70970a2bf58fce49d26ea18c3410d38a3e64aadc8fbae5af438890",
+      "source": "/dev/shm/rpent_eval/assets/robouniverse/data/splits/heldout500.csv",
+      "sampling_seed": 20261209,
+      "by_robot": {
+        "agilex": 100,
+        "franka": 100
+      },
+      "by_skill_category": {
+        "agilex::cooperative_assembly_disassembly": 11,
+        "agilex::cooperative_transport_reorient": 12,
+        "agilex::coordinated_transfer": 11,
+        "agilex::deformable_manipulation": 15,
+        "agilex::handover_regrasp": 19,
+        "agilex::stabilize_manipulate": 22,
+        "agilex::staged_coordination": 10,
+        "franka::actuate": 11,
+        "franka::assemble": 12,
+        "franka::clean": 12,
+        "franka::composite": 10,
+        "franka::deform": 11,
+        "franka::open_close": 11,
+        "franka::place": 11,
+        "franka::reposition": 11,
+        "franka::transfer_mix": 11
+      },
+      "train_overlap_checks": {
+        "data/robouniverse/train.jsonl": 0
+      }
+    }
+  }
+}
