@@ -431,3 +431,10 @@ pytest tests/unit_tests/robots/rl/test_rl_core.py \
 ```
 
 - **Burst-safe `max_concurrent_opens` & RoboPaint CPU affinity**: `SimPoolManager` supports `--max-concurrent-opens` (`max_concurrent_opens` in `serve.py` YAMLs) to bound simultaneous cold-launch RPCs (such as Unity `AgentArk.x86_64` startup waves) without restricting steady-state active sessions, while `_configure_robopaint` defaults `RPENT_WORKER_CPU_CORES=4` so Unity PhysX does not spawn 100+ threads per worker on high-core servers.
+
+## Real-Franka Zero-Shot Deployment
+
+For zero-shot deployment of `rpent-harness-v2` RL checkpoints (and `Base`) onto physical single-arm or dual-arm Franka Research 3 + Robotiq 2F-85 + RealSense D435i setups:
+
+- Full guide (General Frame / midpoint kinematics, `F_T_EE` + dynamic pad TCP, soft-impedance & `q7` folding, 3-tier parallel read execution, calibration verification, and troubleshooting): **[`REAL_FRANKA_GUIDE.md`](./REAL_FRANKA_GUIDE.md)**
+- Sanitized launch & operations scripts (`launch_sglang_tp4.sh`, `start_base_services.sh`, `start_env_server.sh`, `check_status.sh`, `reset_robot.sh`, `run_eval.sh`): **[`tools/rl/real_franka/README.md`](../../tools/rl/real_franka/README.md)**
