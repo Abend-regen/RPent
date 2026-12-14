@@ -71,9 +71,9 @@ def test_rollout_cli_defaults_and_seed_passthrough(tmp_path: Path) -> None:
             str(tmp_path / "out"),
         ]
     )
-    assert args.keep_messages == 6
-    assert args.keep_recent_images == 2
-    assert args.keep_recent_thinking == 2
+    assert args.keep_messages == 10
+    assert args.keep_recent_images == 4
+    assert args.keep_recent_thinking == 4
     assert args.preserve_opening_images is True
     assert args.temperature == pytest.approx(1.0)
     assert args.top_p == pytest.approx(0.95)
@@ -376,9 +376,9 @@ def test_real_franka_episode_alignment_length_compaction_and_outcome(
         "max_messages": None,
         "context_window": 65536,
         "max_tokens": 48000,
-        "keep_messages": 6,
-        "keep_recent_images": 2,
-        "keep_recent_thinking": 2,
+        "keep_messages": 10,
+        "keep_recent_images": 4,
+        "keep_recent_thinking": 4,
         "preserve_opening_images": True,
     }
     saved = json.loads((out_dir_1 / "outcome.json").read_text(encoding="utf-8"))
@@ -424,9 +424,9 @@ def test_real_franka_episode_alignment_length_compaction_and_outcome(
     def fake_call_vlm_compaction(client, **kwargs):
         nonlocal turn_counter
         turn_counter += 1
-        # First 4 turns run view_env so history grows, with usage reporting 49,000 prompt_tokens
-        # on turn 4 to trigger usage-driven proactive compaction before turn 5.
-        if turn_counter <= 4:
+        # First 6 turns run view_env so history exceeds 10/4/4 retention window, with usage
+        # reporting 49,000 prompt_tokens on turn 6 to trigger usage-driven proactive compaction.
+        if turn_counter <= 6:
             return {
                 "choices": [
                     {
@@ -446,11 +446,11 @@ def test_real_franka_episode_alignment_length_compaction_and_outcome(
                     }
                 ],
                 "usage": {
-                    "prompt_tokens": 49000 if turn_counter == 4 else 1000,
+                    "prompt_tokens": 49000 if turn_counter == 6 else 1000,
                     "completion_tokens": 200,
                 },
             }
-        # Turn 5 stops via finish_reason=length after compaction has fired.
+        # Turn 7 stops via finish_reason=length after compaction has fired.
         return {
             "choices": [
                 {
@@ -472,10 +472,10 @@ def test_real_franka_episode_alignment_length_compaction_and_outcome(
         task="compaction test",
         dry_run=True,
         confirm_override=False,
-        max_turns_override=6,
+        max_turns_override=8,
     )
     assert outcome_cmp["compaction_count"] >= 1
-    assert outcome_cmp["usage"]["prompt_tokens"] == 1000 * 3 + 49000 + 5000
+    assert outcome_cmp["usage"]["prompt_tokens"] == 1000 * 5 + 49000 + 5000
 
     # 4) Stage 2 overflow guard: context_window - prompt_tokens < max_tokens forces compaction,
     #    and terminates as context_length_exceeded if still over budget.
@@ -563,3 +563,35 @@ def test_eval_suite_v2_alignment_and_configs() -> None:
     assert "--mamba-scheduler-strategy" in real_sgl_sh
     assert "--cuda-graph-max-bs-decode" in real_sgl_sh
     assert "--disable-fast-image-processor" not in real_sgl_sh
+
+    # Compaction defaults unified to 10/4/4 across CompactionConfig, real_franka YAMLs, and run_tier1_eval.py
+    import inspect
+    from robots.rl.protocol.conversation import CompactionConfig
+
+    default_cmp = CompactionConfig()
+    assert (
+        default_cmp.keep_messages,
+        default_cmp.keep_recent_images,
+        default_cmp.keep_recent_thinking,
+    ) == (10, 4, 4)
+
+    for yaml_name in (
+        "real_franka_single.example.yaml",
+        "real_franka_dual.example.yaml",
+    ):
+        inf_cfg = yaml.safe_load(
+            (REPO_ROOT / "robots/rl/configs" / yaml_name).read_text(encoding="utf-8")
+        )["inference"]
+        assert inf_cfg["keep_messages"] == 10
+        assert inf_cfg["keep_recent_images"] == 4
+        assert inf_cfg["keep_recent_thinking"] == 4
+        assert inf_cfg["preserve_opening_images"] is True
+
+    sig = inspect.signature(run_eval_mod.run_rollout_env)
+    assert sig.parameters["keep_messages"].default == 10
+    assert sig.parameters["keep_recent_images"].default == 4
+    assert sig.parameters["keep_recent_thinking"].default == 4
+    tier1_src = (REPO_ROOT / "eval/scripts/run_tier1_eval.py").read_text(encoding="utf-8")
+    assert '"--keep-messages"' in tier1_src
+    assert '"--keep-recent-images"' in tier1_src
+    assert '"--keep-recent-thinking"' in tier1_src

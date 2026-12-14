@@ -895,9 +895,9 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Token trigger for history compaction (default: 48000 for dynamic, aligned with RLinf)",
     )
-    parser.add_argument("--keep-messages", type=int, default=6)
-    parser.add_argument("--keep-recent-images", type=int, default=2)
-    parser.add_argument("--keep-recent-thinking", type=int, default=2)
+    parser.add_argument("--keep-messages", type=int, default=10)
+    parser.add_argument("--keep-recent-images", type=int, default=4)
+    parser.add_argument("--keep-recent-thinking", type=int, default=4)
     parser.add_argument(
         "--preserve-opening-images",
         action=argparse.BooleanOptionalAction,

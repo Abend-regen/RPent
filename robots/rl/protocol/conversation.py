@@ -395,7 +395,16 @@ def validate_tool_calls_batch(
                 raw_cam = arguments.get("camera")
                 target_step = latest_step if raw_step is None else int(raw_step)
                 target_cam = default_camera if raw_cam is None else str(raw_cam)
-                if target_cam is not None and (target_step, target_cam) not in seen_views:
+                is_latest_text_only = (
+                    arguments.get("prompt") is not None
+                    and arguments.get("point") is None
+                    and target_step == latest_step
+                )
+                if (
+                    not is_latest_text_only
+                    and target_cam is not None
+                    and (target_step, target_cam) not in seen_views
+                ):
                     return (
                         "tool_unseen_view",
                         f"View (step={target_step}, camera={target_cam!r}) has not been "

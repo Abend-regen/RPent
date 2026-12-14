@@ -549,9 +549,11 @@ def system_prompt(variables: Mapping[str, object] | None = None) -> str:
         sections[-1] = sections[-1].replace(
             "Emit exactly one tool call per reply.",
             f"Call execute_actions, view_env, or any termination tool alone as the single tool call in a reply. "
-            f"Read-only measurements (segment and back_project) on already-displayed (step, camera) views may be "
-            f"batched up to {max_parallel_read} calls in one reply; any back_project(mask_id=...) in a batch must "
-            f"reference a mask_id returned in an earlier turn—never guess a mask_id in the same turn as segment.",
+            f"Read-only measurements (segment and back_project) may be batched up to {max_parallel_read} calls "
+            f"in one reply (text-only segment(prompt=...) may query any camera on the current step, while "
+            f"point/pixel/box or historical-step queries require an already-displayed (step, camera) view); any "
+            f"back_project(mask_id=...) in a batch must reference a mask_id returned in an earlier turn—never guess "
+            f"a mask_id in the same turn as segment.",
         )
     if not variables.get("reasoning", True):
         sections[-1] = sections[-1].replace(

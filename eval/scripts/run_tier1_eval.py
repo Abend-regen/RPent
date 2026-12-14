@@ -410,6 +410,9 @@ def run_rollout_env(
     worker_cap: int | None = None,
     seed: int | None = None,
     limit: int | None = None,
+    keep_messages: int = 10,
+    keep_recent_images: int = 4,
+    keep_recent_thinking: int = 4,
     max_sweeps: int = 4,
 ) -> int:
     spec = ENV_SPECS[env_name]
@@ -491,11 +494,11 @@ def run_rollout_env(
             "--compaction-max-tokens",
             "48000",
             "--keep-messages",
-            "6",
+            str(keep_messages),
             "--keep-recent-images",
-            "2",
+            str(keep_recent_images),
             "--keep-recent-thinking",
-            "2",
+            str(keep_recent_thinking),
             "--preserve-opening-images",
             "--compaction-tokenizer",
             str(tokenizer_dir),
@@ -568,6 +571,24 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=None, help="Optional sampling seed forwarded to rollout.py")
     parser.add_argument("--limit", type=int, default=None, help="Optional per-env episode limit (e.g. 2 for smoke)")
     parser.add_argument("--concurrency", type=int, default=None, help="Optional concurrency override")
+    parser.add_argument(
+        "--keep-messages",
+        type=int,
+        default=10,
+        help="Dynamic compaction keep_messages forwarded to rollout.py (default: 10; pass 6 for legacy Stage 1 ckpts)",
+    )
+    parser.add_argument(
+        "--keep-recent-images",
+        type=int,
+        default=4,
+        help="Dynamic compaction keep_recent_images forwarded to rollout.py (default: 4; pass 2 for legacy Stage 1 ckpts)",
+    )
+    parser.add_argument(
+        "--keep-recent-thinking",
+        type=int,
+        default=4,
+        help="Dynamic compaction keep_recent_thinking forwarded to rollout.py (default: 4; pass 2 for legacy Stage 1 ckpts)",
+    )
     parser.add_argument("--keep-simpool", action="store_true", help="Do not tear down last SimPool on exit")
     args = parser.parse_args()
 
@@ -610,6 +631,9 @@ def main() -> None:
                 worker_cap=cfg_workers,
                 seed=args.seed,
                 limit=args.limit,
+                keep_messages=args.keep_messages,
+                keep_recent_images=args.keep_recent_images,
+                keep_recent_thinking=args.keep_recent_thinking,
             )
             log(f"[{env_name}] Finished: {done}/{target}")
             # Run per-env summary right after completion

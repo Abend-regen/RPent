@@ -132,6 +132,10 @@ def test_back_project_mask_id_accepts_null_or_matching_camera_step_and_rejects_m
         def opening(self, q, arm):
             return 1.0
 
+        def gripper(self, q, arm, opening):
+            del arm, opening
+            return np.asarray(q, dtype=np.float64).copy()
+
     monkeypatch.setattr(
         RoboUniverseRLPrimitives,
         "_load_calibration",
@@ -576,7 +580,7 @@ def test_tier2_allows_up_to_M_mixed_readonly_calls_and_rejects_M_plus_1() -> Non
     assert err_kind_5 == "tool_parallel_violation" and parsed_5 is None
 
 
-def test_seen_views_blocks_unobserved_step_and_implicit_latest_step_after_unobserved_action() -> None:
+def test_seen_views_allows_latest_text_segment_and_blocks_point_historical_and_pixel_box() -> None:
     opened = {
         "environment": "libero",
         "system_prompt": "sys",
@@ -591,14 +595,30 @@ def test_seen_views_blocks_unobserved_step_and_implicit_latest_step_after_unobse
                     "parameters": {
                         "type": "object",
                         "properties": {
-                            "prompt": {"type": "string"},
+                            "prompt": {"type": ["string", "null"]},
+                            "point": {"type": ["array", "null"]},
                             "camera": {"type": ["string", "null"]},
                             "step": {"type": ["integer", "null"]},
                         },
-                        "required": ["prompt"],
                     },
                 },
-            }
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "back_project",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "mask_id": {"type": ["string", "null"]},
+                            "pixel": {"type": ["array", "null"]},
+                            "box": {"type": ["array", "null"]},
+                            "camera": {"type": ["string", "null"]},
+                            "step": {"type": ["integer", "null"]},
+                        },
+                    },
+                },
+            },
         ],
     }
     conv = _conv_from_opened(opened, max_parallel_read_calls=8)
@@ -611,23 +631,194 @@ def test_seen_views_blocks_unobserved_step_and_implicit_latest_step_after_unobse
     assert conv.latest_step == 1
     assert (1, "agentview") not in conv.seen_views
 
-    # Implicit step=None (resolves to latest_step=1) MUST be blocked because step 1 wasn't observed!
-    err_imp, _, parsed_imp, _ = conv.validate_or_retry_batch(
-        [{"id": "1", "name": "segment", "arguments": '{"prompt": "cube", "camera": "agentview"}'}]
-    )
-    assert err_imp == "tool_unseen_view" and parsed_imp is None
+    # 1) Text-only segment(prompt=...) on latest_step (implicit step=None or explicit step=1)
+    #    MUST skip seen_views and succeed without tool_unseen_view!
+    for args_json in (
+        '{"prompt": "cube", "camera": "agentview"}',
+        '{"prompt": "cube", "camera": "wrist", "step": 1}',
+    ):
+        err_ok, _, parsed_ok, _ = conv.validate_or_retry_batch(
+            [{"id": "t1", "name": "segment", "arguments": args_json}]
+        )
+        assert err_ok is None and parsed_ok is not None
 
-    # Explicit step=0 (which WAS observed on opening) MUST be allowed!
+    # 2) Point-prompted segment(point=...) and hybrid segment(prompt=..., point=...) on unobserved
+    #    latest_step MUST still be strictly rejected with tool_unseen_view.
+    for args_json in (
+        '{"point": [100, 120], "camera": "agentview"}',
+        '{"prompt": "cube", "point": [100, 120], "camera": "agentview"}',
+    ):
+        err_pt, _, parsed_pt, _ = conv.validate_or_retry_batch(
+            [{"id": "p1", "name": "segment", "arguments": args_json}]
+        )
+        assert err_pt == "tool_unseen_view" and parsed_pt is None
+
+    # 3) Pixel / box back_project on unobserved latest_step MUST still be rejected with tool_unseen_view.
+    for args_json in (
+        '{"pixel": [100, 120], "camera": "agentview"}',
+        '{"box": [10, 10, 80, 80], "camera": "wrist"}',
+    ):
+        err_bp, _, parsed_bp, _ = conv.validate_or_retry_batch(
+            [{"id": "b1", "name": "back_project", "arguments": args_json}]
+        )
+        assert err_bp == "tool_unseen_view" and parsed_bp is None
+
+    # 4) Explicit observed step=0 MUST remain allowed for segment(point=...) and back_project(pixel=...).
     err_s0, _, parsed_s0, _ = conv.validate_or_retry_batch(
         [
             {
                 "id": "2",
                 "name": "segment",
-                "arguments": '{"prompt": "cube", "camera": "agentview", "step": 0}',
+                "arguments": '{"point": [50, 60], "camera": "agentview", "step": 0}',
+            },
+            {
+                "id": "3",
+                "name": "back_project",
+                "arguments": '{"pixel": [50, 60], "camera": "wrist", "step": 0}',
+            },
+        ]
+    )
+    assert err_s0 is None and parsed_s0 is not None and len(parsed_s0) == 2
+
+    # 5) Historical UNOBSERVED step (step=1 once latest_step advances to 2) MUST reject text-only segment!
+    conv.append_tool_result(
+        tool_name="execute_actions",
+        tool_call_id="act_2",
+        text=json.dumps({"final_state": {"step": 2}}),
+    )
+    assert conv.latest_step == 2
+    err_hist, _, parsed_hist, _ = conv.validate_or_retry_batch(
+        [
+            {
+                "id": "4",
+                "name": "segment",
+                "arguments": '{"prompt": "cube", "camera": "agentview", "step": 1}',
             }
         ]
     )
-    assert err_s0 is None and parsed_s0 is not None
+    assert err_hist == "tool_unseen_view" and parsed_hist is None
+
+
+def test_latest_text_segment_lazy_captures_unobserved_camera_and_chains_to_back_project(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """After execute_actions(observe='external'), text-only segment(prompt=..., camera='wrist')
+    passes validation, lazily captures the wrist frame via _capture_single_view, and its returned
+    mask_id chains cleanly into back_project(mask_id=...).
+    """
+    class Cal:
+        arms = ("arm",)
+        frame = Coordinates(np.zeros(3), np.eye(3))
+
+        def pose(self, q, arm):
+            return np.array([0.3, 0.0, 0.1]), np.array([np.pi, 0.0, 0.0])
+
+        def opening(self, q, arm):
+            return 1.0
+
+        def gripper(self, q, arm, opening):
+            del arm, opening
+            return np.asarray(q, dtype=np.float64).copy()
+
+    monkeypatch.setattr(
+        RoboUniverseRLPrimitives,
+        "_load_calibration",
+        staticmethod(lambda _m, _q: Cal()),
+    )
+
+    class _FakeSam3:
+        def segment(
+            self,
+            image_bytes: bytes,
+            *,
+            text_prompt: str | None = None,
+            point: Any = None,
+            min_score: float = 0.0,
+        ):
+            del image_bytes, text_prompt, point, min_score
+            mask = np.zeros((24, 32), dtype=bool)
+            mask[8:16, 10:22] = True
+            return SimpleNamespace(found=True, mask=mask, box=None, score=0.95, reason=None)
+
+    env = _build_rgbd_env(robot="franka")
+    host, opened = _host(env, budget=50, sam3=_FakeSam3())
+    try:
+        prims = host._toolkit._primitives
+        conv = _conv_from_opened(opened, max_parallel_read_calls=8)
+
+        # Advance to step=1 observing ONLY 'external' (so 'wrist' is NOT in step=1 snapshot or seen_views)
+        act_receipt = host.execute(
+            {
+                "name": "execute_actions",
+                "arguments": {
+                    "actions": [{"action": "set_gripper", "opening": 0.0}],
+                    "observe": "external",
+                },
+            }
+        )
+        conv.append_tool_result(
+            tool_name="execute_actions",
+            tool_call_id="c1",
+            text=act_receipt["text"],
+            images=act_receipt.get("images") or (),
+        )
+        assert conv.latest_step == 1
+        assert (1, "external") in conv.seen_views
+        assert (1, "wrist") not in conv.seen_views
+        assert "wrist" not in prims._steps[1].cameras
+
+        # Text-only segment on unobserved 'wrist' at latest_step=1 passes validation and lazy-captures!
+        err, _, parsed, _ = conv.validate_or_retry_batch(
+            [{"id": "s1", "name": "segment", "arguments": '{"prompt": "cube", "camera": "wrist"}'}]
+        )
+        assert err is None and parsed is not None
+        seg_receipt = host.execute({"name": "segment", "arguments": parsed[0]})
+        seg_data = json.loads(seg_receipt["text"])
+        assert "error" not in seg_data
+        assert seg_data["camera"] == "wrist" and seg_data["step"] == 1
+        assert "wrist" in prims._steps[1].cameras
+        mid = seg_data["mask_id"]
+        assert isinstance(mid, str) and mid
+        conv.append_tool_result(
+            tool_name="segment",
+            tool_call_id="s1",
+            text=seg_receipt["text"],
+            images=seg_receipt.get("images") or (),
+        )
+        assert conv.known_mask_ids[mid] == (1, "wrist")
+
+        # Follow-up back_project(mask_id=mid) passes validation and returns valid 3D coordinates!
+        err_bp, _, parsed_bp, _ = conv.validate_or_retry_batch(
+            [{"id": "b1", "name": "back_project", "arguments": json.dumps({"mask_id": mid})}]
+        )
+        assert err_bp is None and parsed_bp is not None
+        bp_receipt = host.execute({"name": "back_project", "arguments": parsed_bp[0]})
+        bp_data = json.loads(bp_receipt["text"])
+        assert "error" not in bp_data
+        assert bp_data["camera"] == "wrist" and bp_data["step"] == 1
+        assert isinstance(bp_data.get("world_xyz"), list) and len(bp_data["world_xyz"]) == 3
+    finally:
+        host.close()
+
+
+def test_prompts_on_demand_observe_seen_views_and_robotwin_6dof_guidance() -> None:
+    rt_sys, _ = render_prompts("robotwin", max_parallel_read_calls=8)
+    assert "text-only segment(prompt=...) may query any camera on the current step" in rt_sys
+    assert "Text-only segment(prompt=...) may query any valid camera on the current step" in rt_sys
+    assert "Only query segment or back_project on (step, camera) views already displayed" not in rt_sys
+    assert 'pass observe="all" only when needed for bimanual alignment' in rt_sys
+    assert 'prefer observe="head"' in rt_sys
+    assert "y >= 0" in rt_sys and "y <= 0" in rt_sys
+    assert "z = 10-18 cm" in rt_sys and "z > 22 cm" in rt_sys
+    assert "omit orientation_rpy" in rt_sys
+
+    rd_sys, _ = render_prompts("robodojo", max_parallel_read_calls=8)
+    assert 'prefer observe="cam_head"' in rd_sys
+    assert '"cam_left_wrist" / "cam_right_wrist"' in rd_sys
+
+    rf_sys, _ = render_prompts("real_dual_franka", max_parallel_read_calls=8)
+    assert 'prefer observe="overview"' in rf_sys
+    assert '"left_wrist" / "right_wrist"' in rf_sys
 
 
 def test_known_mask_ids_blocks_same_turn_blind_guess_and_allows_prior_turn_mask() -> None:
@@ -685,6 +876,10 @@ def test_simpool_execute_batch_runs_sam3_truly_concurrently_with_deterministic_m
 
         def opening(self, q, arm):
             return 1.0
+
+        def gripper(self, q, arm, opening):
+            del arm, opening
+            return np.asarray(q, dtype=np.float64).copy()
 
     monkeypatch.setattr(
         RoboUniverseRLPrimitives,
@@ -978,6 +1173,10 @@ def test_robouniverse_dynamic_camera_switch_depth_binding_and_rl_strict_depth_ga
 
         def opening(self, q, arm):
             return 1.0
+
+        def gripper(self, q, arm, opening):
+            del arm, opening
+            return np.asarray(q, dtype=np.float64).copy()
 
     monkeypatch.setattr(
         RoboUniverseRLPrimitives,

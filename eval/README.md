@@ -61,7 +61,7 @@ ROBOUNIVERSE_DATA_ROOT=/path/to/assets/robouniverse/data \
 
 Aligned 1-to-1 with `rpent-harness-v2` RL training (`async_base.yaml`) and `Qwen3.8-27B/generation_config.json`:
 - **Sampling**: `temperature=1.0`, `top_p=0.95`, `top_k=20`, `seed=None` (optional `--seed`), `max_tokens=8192`, `thinking=true`
-- **Context & Compaction**: `context_window=65536`, `context_management=dynamic`, `compaction_max_tokens=48000`, `keep_messages=6`, `keep_recent_images=2`, `keep_recent_thinking=2`, `preserve_opening_images=true`, exact Qwen3.8 `--compaction-tokenizer`
+- **Context & Compaction**: `context_window=65536`, `context_management=dynamic`, `compaction_max_tokens=48000`, `keep_messages=10`, `keep_recent_images=4`, `keep_recent_thinking=4`, `preserve_opening_images=true`, exact Qwen3.8 `--compaction-tokenizer` (CLI flags `--keep-messages` / `--keep-recent-images` / `--keep-recent-thinking` support overriding to `6/2/2` for legacy Stage 1 ckpts)
 - **Tool Protocol & Turn Budgets**: `max_actions_per_call=4`, `max_parallel_read_calls=8`, `max_output_retries=1` (monotonic episode-wide), `include_jaw_mm=true`, `default_max_turns` (`40` standard/single-arm, `50` RoboUniverse & RealDualFranka, `60` RoboDojo, `80` RoboPaint)
 - **Persistence**: `--save-trajectory` (lossless `full_messages` + `usage` + `rollout_config` + PNGs) + `--resume` to `$RPENT_EVAL_OUTPUT_ROOT/<model_tag>/<env_name>/`
 

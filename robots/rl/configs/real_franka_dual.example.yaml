@@ -83,3 +83,7 @@ inference:
   max_tokens: 8192
   context_window: 65536
   compaction_max_tokens: 48000
+  keep_messages: 10
+  keep_recent_images: 4
+  keep_recent_thinking: 4
+  preserve_opening_images: true

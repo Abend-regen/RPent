@@ -1,6 +1,6 @@
 # Real-Franka Deployment Scripts (`tools/rl/real_franka`)
 
-Sanitized, ready-to-use shell wrappers for serving `Qwen3.8-27B` V2 RL checkpoints (or `Base`) via TP=4 SGLang and running zero-shot single-arm or dual-arm Franka Research 3 + Robotiq 2F-85 trials under the **`rpent-harness-v2`** unified eval protocol (`max_parallel_read_calls=8`, `max_turns=40` single / `50` dual, `max_tokens=8192`, `temperature=1.0`, `top_p=0.95`, `top_k=20`, `keep=6/2/2`).
+Sanitized, ready-to-use shell wrappers for serving `Qwen3.8-27B` V2 RL checkpoints (or `Base`) via TP=4 SGLang and running zero-shot single-arm or dual-arm Franka Research 3 + Robotiq 2F-85 trials under the **`rpent-harness-v2`** unified eval protocol (`max_parallel_read_calls=8`, `max_turns=40` single / `50` dual, `max_tokens=8192`, `temperature=1.0`, `top_p=0.95`, `top_k=20`, `keep=10/4/4`).
 
 ## Scripts
 
