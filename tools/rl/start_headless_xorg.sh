@@ -78,6 +78,7 @@ Section "Device"
     BusID "${pci}"
     Option "AllowEmptyInitialConfiguration" "True"
     Option "HardDPMS" "false"
+    Option "Interactive" "0"
 EndSection
 Section "Screen"
     Identifier "Screen${gpu}"
