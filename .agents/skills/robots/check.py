@@ -158,8 +158,8 @@ def _exported_names(tree: ast.Module) -> set[str]:
 
 def check_exports(robot_dir: str, root: Path | None = None) -> list[route.Finding]:
     """Check that each robot package exposes get_robot_spec and get_toolkit."""
-    if robot_dir == "robots/rl":
-        # The standalone simulator service uses its own environment factories.
+    if robot_dir in {"robots/arx5", "robots/rl"}:
+        # Service packages in rpent.robots.base have no traditional agent factories.
         return []
     base = root or route.REPO_ROOT
     init_rel = f"{robot_dir}/__init__.py"
