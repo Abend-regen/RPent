@@ -844,7 +844,11 @@ def register_env(spec: EnvSpec) -> EnvSpec:
 
 
 def default_max_turns(environment: str) -> int:
-    """Return the default max turns for ``environment`` (60 for RoboDojo, 40 others)."""
+    """Return the default max turns for ``environment``.
+
+    Aligned with online RL ``async_base.yaml``: 80 for RoboPaint, 60 for
+    RoboDojo, 50 for RoboUniverse and RealDualFranka, 40 for all others.
+    """
     return int(DEFAULT_MAX_TURNS.get(environment, 40))
 
 
@@ -965,6 +969,7 @@ for _spec in (
         primitives_module="robots.rl.envs.robouniverse",
         primitives_cls_name="RoboUniverseRLPrimitives",
         backend_cls=RoboUniverseBackend,
+        default_max_turns=50,
         finalize_on_exit=True,
         custom_system_prompt=False,
     ),
@@ -991,6 +996,7 @@ for _spec in (
         primitives_module="robots.rl.envs.real_dual_franka",
         primitives_cls_name="RealDualFrankaRLPrimitives",
         backend_cls=RealDualFrankaBackend,
+        default_max_turns=50,
     ),
     EnvSpec(
         name="robopaint",
@@ -1003,6 +1009,7 @@ for _spec in (
         primitives_module="robots.rl.envs.robopaint",
         primitives_cls_name="RoboPaintRLPrimitives",
         backend_cls=RoboPaintBackend,
+        default_max_turns=80,
     ),
 ):
     register_env(_spec)

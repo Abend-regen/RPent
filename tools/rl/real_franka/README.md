@@ -1,17 +1,17 @@
 # Real-Franka Deployment Scripts (`tools/rl/real_franka`)
 
-Sanitized, ready-to-use shell wrappers for serving `Qwen3.8-27B` V2 RL checkpoints (or `Base`) via TP=4 SGLang and running zero-shot single-arm or dual-arm Franka Research 3 + Robotiq 2F-85 trials under the **`rpent-harness-v2`** 3-tier concurrent read workflow (`max_parallel_read_calls=8`, `max_turns=40`).
+Sanitized, ready-to-use shell wrappers for serving `Qwen3.8-27B` V2 RL checkpoints (or `Base`) via TP=4 SGLang and running zero-shot single-arm or dual-arm Franka Research 3 + Robotiq 2F-85 trials under the **`rpent-harness-v2`** unified eval protocol (`max_parallel_read_calls=8`, `max_turns=40` single / `50` dual, `max_tokens=8192`, `temperature=1.0`, `top_p=0.95`, `top_k=20`, `keep=6/2/2`).
 
 ## Scripts
 
 | Script | Runs On | Responsibility |
 | :--- | :--- | :--- |
-| `launch_sglang_tp4.sh` | GPU Server (A100 / A800 / H100) | Starts SGLang TP=4 (or auto-TP from `--gpus`) with `--context-length 98304`, `--reasoning-parser qwen3`, `--tool-call-parser qwen3_coder`, and automatic `ninja`/`nvcc` `PATH` wiring for FlashInfer JIT. |
+| `launch_sglang_tp4.sh` | GPU Server (A100 / A800 / H100) | Starts SGLang TP=4 (or auto-TP from `--gpus`) with `--dtype bfloat16`, `--enable-cache-report`, `--mamba-full-memory-ratio 1.3`, auto-compatible Mamba cache & CUDA-graph flags (`0.5.12` A100 & `0.5.22+` H100), fast image processor, `--reasoning-parser qwen3`, `--tool-call-parser qwen3_coder`, and automatic `ninja`/`nvcc` `PATH` wiring for FlashInfer JIT. |
 | `start_base_services.sh` | Robot Control PC | Non-invasively starts local Ray Head (`6379`) and SAM3 (`44879`) after a reboot; skips any port already listening. |
 | `start_env_server.sh` | Robot Control PC | Safely restarts `robots.dual_franka.env_server` (or `robots.franka.env_server`) on `--port $RPENT_ENV_PORT` and waits for `env.get_env_meta`. |
 | `check_status.sh` | Robot Control PC | Read-only check of Ray (`6379`), SAM3 (`44879`), RPC (`18081`), VLM endpoints (`30122`/`30100`), and per-arm `joint_health`. |
 | `reset_robot.sh` | Robot Control PC | Opens Robotiq gripper(s) via direct RS-485 (`85 mm`) **before** calling `env.reset()`, then prints `joint_health`. |
-| `run_eval.sh` | Robot Control PC | Runs `tools/rl/run_real_franka.py` with `--model <v2-s80\|base>`, `--max-parallel-read-calls 8`, `--max-response-tokens <N>` (`v2-s80` defaults to `8192`, `base` to `16384`), `--arm <right\|left\|dual>`, `--max-turns 40`, and `--reset`. |
+| `run_eval.sh` | Robot Control PC | Runs `tools/rl/run_real_franka.py` with `--model <v2-s80\|base>`, `--max-parallel-read-calls 8`, unified default `--max-response-tokens 8192`, `--arm <right\|left\|dual>` (auto `max_turns`: `40` single / `50` dual), unified sampling (`T=1.0, top_p=0.95, top_k=20`), and `--reset`. |
 
 ## Quickstart
 
@@ -70,11 +70,10 @@ bash tools/rl/real_franka/run_eval.sh \
   --config /path/to/rl_dual.yaml \
   --task "Hand over the cube from the right arm to the left arm."
 
-# Evaluate Base model (16k tokens/turn to prevent thinking truncation)
+# Evaluate Base model (unified 8192 tok/turn default; override with --max-response-tokens if needed)
 bash tools/rl/real_franka/run_eval.sh \
   --model base --arm right --reset \
   --config /path/to/rl_single_right.yaml \
-  --max-response-tokens 16384 \
   --task "Pick up the red cube and place it onto the white plate."
 ```
 

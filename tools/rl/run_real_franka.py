@@ -57,11 +57,19 @@ from robots.rl.envs.real_franka_rpc import (
     build_rpc_franka_backend,
     resolve_rl_franka_config,
 )
+from robots.rl.envs.registry import default_max_turns
 from robots.rl.protocol.conversation import (
     CompactionConfig,
     EpisodeConversation,
+    estimate_logical_tokens,
 )
-from robots.rl.sft.llm_client import detect_provider, split_inline_thinking
+from robots.rl.protocol.validation import classify_empty_tool_calls
+from robots.rl.sft.llm_client import (
+    ContextLengthExceededError,
+    _parse_context_length_error,
+    detect_provider,
+    split_inline_thinking,
+)
 from robots.rl.sft.rollout import _normalize_tool_calls_for_turn
 from robots.rl.toolkit import RLToolkit, openai_tool_schemas, render_prompts
 from rpent.utils.logging import get_logger, init_output_dir
@@ -361,7 +369,8 @@ def _call_vlm(
     max_tokens: int,
     parallel_tool_calls: bool = True,
     thinking: bool = True,
-    top_k: int = -1,
+    top_k: int = 20,
+    seed: int | None = None,
     provider: str = "auto",
     api_key: str | None = None,
 ) -> dict[str, Any]:
@@ -383,6 +392,8 @@ def _call_vlm(
         "top_p": top_p,
         "max_tokens": max_tokens,
     }
+    if seed is not None:
+        payload["seed"] = int(seed)
     if resolved_provider == "sglang":
         payload["top_k"] = int(top_k)
         payload["chat_template_kwargs"] = {
@@ -394,6 +405,10 @@ def _call_vlm(
         headers=headers,
         json=payload,
     )
+    if resp.status_code == 400:
+        ctx_err = _parse_context_length_error(resp.text)
+        if ctx_err is not None:
+            raise ctx_err
     resp.raise_for_status()
     return resp.json()
 
@@ -488,10 +503,46 @@ def run_real_episode(
 ) -> dict[str, Any]:
     cfg = resolve_rl_franka_config(cfg)
     inf = cfg.get("inference", {})
-    max_turns = int(max_turns_override or inf.get("max_turns", 40))
+    mode = str(cfg.get("mode", "single")).lower()
+    env_name = "real_dual_franka" if mode == "dual" else "real_franka"
+    raw_max_turns = (
+        max_turns_override if max_turns_override is not None else inf.get("max_turns")
+    )
+    max_turns = (
+        int(raw_max_turns) if raw_max_turns is not None else default_max_turns(env_name)
+    )
     max_output_retries = int(inf.get("max_output_retries", 1))
     max_parallel_read_calls = int(inf.get("max_parallel_read_calls", 8))
     thinking_enabled = bool(inf.get("thinking", True))
+    temperature = float(inf.get("temperature", 1.0))
+    top_p = float(inf.get("top_p", 0.95))
+    top_k = int(inf.get("top_k", 20))
+    raw_seed = inf.get("seed", None)
+    seed: int | None = None if raw_seed is None else int(raw_seed)
+    provider_mode = str(inf.get("provider", "auto"))
+    resolved_provider = detect_provider(
+        provider_mode,  # type: ignore[arg-type]
+        model_name=str(inf.get("model_name", "")),
+        model_urls=[str(inf.get("model_url", ""))],
+        api_key=api_key,
+    )
+    max_response_tokens = int(inf.get("max_tokens", 8192))
+    context_window = int(inf.get("context_window", 65536))
+    compaction_max_tokens = int(inf.get("compaction_max_tokens", 48000))
+    keep_messages = int(inf.get("keep_messages", 6))
+    keep_recent_images = int(inf.get("keep_recent_images", 2))
+    keep_recent_thinking = int(inf.get("keep_recent_thinking", 2))
+    preserve_opening_images = bool(inf.get("preserve_opening_images", True))
+    compaction_cfg = CompactionConfig(
+        strategy="dynamic",
+        max_messages=None,
+        context_window=context_window,
+        max_tokens=compaction_max_tokens,
+        keep_messages=keep_messages,
+        keep_recent_images=keep_recent_images,
+        keep_recent_thinking=keep_recent_thinking,
+        preserve_opening_images=preserve_opening_images,
+    )
     if output_dir is not None:
         output_dir.mkdir(parents=True, exist_ok=True)
     init_output_dir(output_dir, file_log=(output_dir is not None))
@@ -524,24 +575,18 @@ def run_real_episode(
         max_parallel_read_calls=max_parallel_read_calls,
         initial_images=list(init_obs.images),
         initial_image_cameras=init_cameras,
-        compaction=CompactionConfig(
-            strategy="dynamic",
-            max_tokens=int(inf.get("compaction_max_tokens", 48000)),
-            keep_messages=6,
-            keep_recent_images=2,
-            keep_recent_thinking=2,
-        ),
+        compaction=compaction_cfg,
     )
 
     confirm_active = (
         getattr(toolkit._primitives, "_confirm_move_fn", None) is not None
     )
-    max_response_tokens = int(inf.get("max_tokens", 8192))
     monitor = _OperatorMonitor(enabled=(not confirm_active and not observe_only))
     monitor.start()
     print(
         f"[RealFranka] Started {toolkit.environment} | task={task!r} | "
         f"max_turns={max_turns} | max_response_tokens={max_response_tokens} | "
+        f"sampling=(T={temperature}, top_p={top_p}, top_k={top_k}, seed={seed}) | "
         f"confirm_before_move={confirm_active} | observe_only={observe_only}",
         flush=True,
     )
@@ -559,6 +604,20 @@ def run_real_episode(
     started = time.perf_counter()
     stop_reason = "observe_only" if (observe_only and max_turns <= 0) else "max_turns"
     turns_run = 0
+    usage_totals = {
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "cached_tokens": 0,
+    }
+    last_turn_tokens: int | None = None
+    last_msg_count = len(conv.messages)
+
+    def _measure_prompt_tokens() -> int | None:
+        if last_turn_tokens is not None:
+            delta_msgs = conv.messages[last_msg_count:]
+            return last_turn_tokens + estimate_logical_tokens(delta_msgs)
+        return None
+
     try:
         with httpx.Client(timeout=600.0, trust_env=False) as client:
             for turn_idx in range(max_turns):
@@ -575,24 +634,90 @@ def run_real_episode(
                     )
                     break
 
-                turns_run = turn_idx + 1
-                conv.maybe_compact()
-                messages = conv.wire_messages(inline_base64=True)
-                resp = _call_vlm(
-                    client,
-                    model_url=str(inf["model_url"]),
-                    model_name=str(inf["model_name"]),
-                    messages=messages,
-                    tools=tools,
-                    temperature=float(inf.get("temperature", 0.2)),
-                    top_p=float(inf.get("top_p", 0.95)),
-                    max_tokens=max_response_tokens,
-                    parallel_tool_calls=bool(max_parallel_read_calls > 1),
-                    thinking=thinking_enabled,
-                    top_k=int(inf.get("top_k", -1)),
-                    provider=str(inf.get("provider", "auto")),
-                    api_key=api_key,
+                # Stage 1: Proactive compaction aligned with rollout.py / RLinf.
+                est_current_tokens = _measure_prompt_tokens()
+                if conv.maybe_compact(current_tokens=est_current_tokens):
+                    last_turn_tokens = None
+
+                # Stage 2: Hard context_window - prompt_tokens < max_response_tokens guard
+                # with at most 1 forced compaction (never clamping max_tokens).
+                resp: dict[str, Any] | None = None
+                for overflow_attempt in range(2):
+                    prompt_tokens_est = _measure_prompt_tokens()
+                    if prompt_tokens_est is None:
+                        prompt_tokens_est = conv.estimate_tokens()
+                    if context_window - prompt_tokens_est < max_response_tokens:
+                        if overflow_attempt == 0 and conv.maybe_compact(
+                            current_tokens=max(prompt_tokens_est, context_window),
+                            force=True,
+                        ):
+                            last_turn_tokens = None
+                            continue
+                        stop_reason = "context_length_exceeded"
+                        resp = None
+                        break
+
+                    messages = conv.wire_messages(inline_base64=True)
+                    try:
+                        resp = _call_vlm(
+                            client,
+                            model_url=str(inf["model_url"]),
+                            model_name=str(inf["model_name"]),
+                            messages=messages,
+                            tools=tools,
+                            temperature=temperature,
+                            top_p=top_p,
+                            max_tokens=max_response_tokens,
+                            parallel_tool_calls=bool(max_parallel_read_calls > 1),
+                            thinking=thinking_enabled,
+                            top_k=top_k,
+                            seed=seed,
+                            provider=provider_mode,
+                            api_key=api_key,
+                        )
+                        break
+                    except ContextLengthExceededError as ctx_exc:
+                        forced_tokens = max(
+                            ctx_exc.input_tokens or context_window,
+                            context_window,
+                        )
+                        if overflow_attempt == 0 and conv.maybe_compact(
+                            current_tokens=forced_tokens,
+                            force=True,
+                        ):
+                            last_turn_tokens = None
+                            logger.info(
+                                "Context length exceeded on turn %d (in=%s max=%s); "
+                                "forced 1 compaction and retrying",
+                                turn_idx + 1,
+                                ctx_exc.input_tokens,
+                                ctx_exc.max_context_tokens,
+                            )
+                            continue
+                        stop_reason = "context_length_exceeded"
+                        resp = None
+                        break
+
+                if resp is None:
+                    break
+
+                usage = resp.get("usage") or {}
+                prompt_toks = int(usage.get("prompt_tokens") or 0)
+                comp_toks = int(usage.get("completion_tokens") or 0)
+                usage_totals["prompt_tokens"] += prompt_toks
+                usage_totals["completion_tokens"] += comp_toks
+                prompt_details = usage.get("prompt_tokens_details") or {}
+                cached_toks = int(
+                    prompt_details.get("cached_tokens")
+                    or usage.get("prompt_cache_hit_tokens")
+                    or 0
                 )
+                usage_totals["cached_tokens"] += cached_toks
+                if prompt_toks > 0:
+                    last_turn_tokens = prompt_toks + comp_toks
+                    last_msg_count = len(conv.messages) + 1
+
+                turns_run += 1
                 choice = resp["choices"][0]
                 msg = choice["message"]
                 finish_reason = choice.get("finish_reason")
@@ -618,27 +743,19 @@ def run_real_episode(
                     reasoning_content=reasoning,
                     tool_calls=wire_calls or None,
                 )
-                if finish_reason == "length" and not parsed_calls:
-                    _, _, _, should_retry = conv.record_protocol_error_or_retry(
-                        "response_truncated",
-                        "Your response hit max_tokens before emitting a complete tool call. "
-                        "Keep thinking concise and emit a valid tool call.",
-                    )
-                    if should_retry:
-                        continue
+                if finish_reason == "length":
                     stop_reason = "response_truncated"
+                    break
+                if finish_reason not in {None, "stop", "tool_calls", "function_call"}:
+                    stop_reason = str(finish_reason)
                     break
 
                 if not parsed_calls:
-                    from robots.rl.protocol.validation import (
-                        classify_empty_tool_calls,
-                    )
-
                     if inline_parse_err is not None:
-                        err_kind = "tool_call_syntax"
-                        err_msg = (
-                            f"Malformed <tool_call> syntax ({inline_parse_err}). "
-                            "Emit a well-formed tool call."
+                        err_kind, _, err_msg = classify_empty_tool_calls(
+                            raw_content,
+                            thinking_enabled=False,
+                            parse_diag=inline_parse_err,
                         )
                     else:
                         full_raw = str(msg.get("content") or "")
@@ -650,12 +767,41 @@ def run_real_episode(
                         )
                         err_kind, _, err_msg = classify_empty_tool_calls(
                             raw_content,
-                            thinking_enabled=missing_think,
+                            thinking_enabled=False,
+                            parse_diag="missing_think_end" if missing_think else None,
                         )
                     _, _, _, should_retry = conv.record_protocol_error_or_retry(
                         err_kind, err_msg
                     )
                     if should_retry:
+                        last_turn_tokens = None
+                        continue
+                    stop_reason = err_kind
+                    break
+
+                malformed_openai_call: str | None = None
+                for call in parsed_calls:
+                    if not str(call.get("name") or "").strip():
+                        malformed_openai_call = "empty_tool_name"
+                        break
+                    raw_a = call.get("arguments")
+                    if isinstance(raw_a, str):
+                        try:
+                            json.loads(raw_a)
+                        except json.JSONDecodeError:
+                            malformed_openai_call = "invalid_arguments_json"
+                            break
+                if malformed_openai_call is not None:
+                    _, _, fb_msg = classify_empty_tool_calls(
+                        "",
+                        thinking_enabled=False,
+                        parse_diag=malformed_openai_call,
+                    )
+                    err_kind, _, _, should_retry = conv.record_protocol_error_or_retry(
+                        "tool_syntax_malformed", fb_msg
+                    )
+                    if should_retry:
+                        last_turn_tokens = None
                         continue
                     stop_reason = err_kind
                     break
@@ -669,6 +815,7 @@ def run_real_episode(
                         flush=True,
                     )
                     if should_retry:
+                        last_turn_tokens = None
                         continue
                     stop_reason = err_kind or "tool_arguments"
                     break
@@ -783,6 +930,32 @@ def run_real_episode(
             except Exception:
                 pass
 
+    rollout_config = {
+        "max_turns": max_turns,
+        "max_tokens": max_response_tokens,
+        "context_window": context_window,
+        "max_actions_per_call": toolkit.max_actions_per_call,
+        "max_parallel_read_calls": max_parallel_read_calls,
+        "max_output_retries": max_output_retries,
+        "thinking": thinking_enabled,
+        "include_jaw_mm": toolkit.include_jaw_mm,
+        "sampling": {
+            "temperature": temperature,
+            "top_p": top_p,
+            "top_k": top_k if resolved_provider == "sglang" else None,
+            "seed": seed,
+        },
+        "compaction": {
+            "strategy": compaction_cfg.strategy,
+            "max_messages": compaction_cfg.max_messages,
+            "context_window": compaction_cfg.context_window,
+            "max_tokens": compaction_cfg.max_tokens,
+            "keep_messages": compaction_cfg.keep_messages,
+            "keep_recent_images": compaction_cfg.keep_recent_images,
+            "keep_recent_thinking": compaction_cfg.keep_recent_thinking,
+            "preserve_opening_images": compaction_cfg.preserve_opening_images,
+        },
+    }
     outcome = {
         "environment": toolkit.environment,
         "model_name": str(inf.get("model_name", "")),
@@ -791,6 +964,9 @@ def run_real_episode(
         "stop_reason": stop_reason,
         "turns": turns_run,
         "env_steps": toolkit._primitives.env_steps,
+        "compaction_count": len(conv.compaction_events),
+        "usage": dict(usage_totals),
+        "rollout_config": rollout_config,
         "elapsed_s": round(time.perf_counter() - started, 2),
     }
     if output_dir is not None:
@@ -869,9 +1045,17 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         dest="max_tokens",
         type=int,
         default=None,
-        help="Override per-turn max response tokens sent to VLM (e.g. 16384 for Base, 8192 for RL ckpt).",
+        help="Override per-turn max response tokens sent to VLM (default: 8192).",
     )
     parser.add_argument("--temperature", type=float, default=None)
+    parser.add_argument("--top-p", type=float, default=None)
+    parser.add_argument("--top-k", type=int, default=None)
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=None,
+        help="Optional sampling seed forwarded to OpenAI/SGLang API (default: None).",
+    )
     parser.add_argument("--api-key", default=None)
     parser.add_argument(
         "--confirm-before-move",
@@ -921,6 +1105,12 @@ def main(argv: list[str] | None = None) -> None:
         inf["max_parallel_read_calls"] = int(args.max_parallel_read_calls)
     if args.temperature is not None:
         inf["temperature"] = float(args.temperature)
+    if args.top_p is not None:
+        inf["top_p"] = float(args.top_p)
+    if args.top_k is not None:
+        inf["top_k"] = int(args.top_k)
+    if args.seed is not None:
+        inf["seed"] = int(args.seed)
     if args.max_tokens is not None:
         inf["max_tokens"] = int(args.max_tokens)
 

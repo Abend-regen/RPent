@@ -174,6 +174,7 @@ async def run_episode(
     temperature: float = 1.0,
     top_p: float = 0.95,
     top_k: int = 20,
+    seed: int | None = None,
     thinking: bool = True,
     reasoning_effort: str | None = None,
     compaction: CompactionConfig | None = None,
@@ -355,6 +356,8 @@ async def run_episode(
                         "temperature": temperature,
                         "top_p": top_p,
                     }
+                    if seed is not None:
+                        payload["seed"] = int(seed)
                     if resolved_provider == "sglang":
                         payload["top_k"] = top_k
                         chat_kwargs: dict[str, Any] = {
@@ -698,6 +701,7 @@ async def run_episode(
                 "temperature": temperature,
                 "top_p": top_p,
                 "top_k": top_k if resolved_provider == "sglang" else None,
+                "seed": seed,
                 "thinking": thinking,
                 "reasoning_effort": reasoning_effort,
                 "compaction_tokenizer": (
@@ -813,7 +817,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--max-turns",
         type=int,
         default=None,
-        help="Override per-environment turn budget (default: 60 for robodojo, 40 for others)",
+        help="Override per-environment turn budget (default: 80 robopaint, 60 robodojo, 50 robouniverse/real_dual_franka, 40 others)",
     )
     parser.add_argument(
         "--recover-incomplete-decisions",
@@ -836,6 +840,12 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--temperature", type=float, default=1.0)
     parser.add_argument("--top-p", type=float, default=0.95)
     parser.add_argument("--top-k", type=int, default=20)
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=None,
+        help="Optional sampling seed forwarded to OpenAI/SGLang API (default: None)",
+    )
     parser.add_argument(
         "--thinking",
         action=argparse.BooleanOptionalAction,
@@ -885,9 +895,9 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Token trigger for history compaction (default: 48000 for dynamic, aligned with RLinf)",
     )
-    parser.add_argument("--keep-messages", type=int, default=10)
-    parser.add_argument("--keep-recent-images", type=int, default=4)
-    parser.add_argument("--keep-recent-thinking", type=int, default=4)
+    parser.add_argument("--keep-messages", type=int, default=6)
+    parser.add_argument("--keep-recent-images", type=int, default=2)
+    parser.add_argument("--keep-recent-thinking", type=int, default=2)
     parser.add_argument(
         "--preserve-opening-images",
         action=argparse.BooleanOptionalAction,
@@ -1047,6 +1057,7 @@ def main() -> None:
                             temperature=args.temperature,
                             top_p=args.top_p,
                             top_k=args.top_k,
+                            seed=args.seed,
                             thinking=args.thinking,
                             reasoning_effort=args.reasoning_effort,
                             compaction=compaction,

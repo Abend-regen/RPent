@@ -398,10 +398,16 @@ def test_feature4_action_limit_and_default_max_turns():
     from robots.rl.protocol.sim_client import SimPoolClient
     from robots.rl.toolkit import RLToolkit, episode_tools, openai_tool_schemas
 
+    assert DEFAULT_MAX_TURNS["robopaint"] == 80
     assert DEFAULT_MAX_TURNS["robodojo"] == 60
+    assert DEFAULT_MAX_TURNS["robouniverse"] == 50
+    assert DEFAULT_MAX_TURNS["real_dual_franka"] == 50
     assert DEFAULT_MAX_TURNS["libero"] == 40
+    assert default_max_turns("robopaint") == 80
     assert default_max_turns("robodojo") == 60
-    for env_name in ("libero", "robotwin", "robolab", "metaworld", "maniskill"):
+    assert default_max_turns("robouniverse") == 50
+    assert default_max_turns("real_dual_franka") == 50
+    for env_name in ("libero", "robotwin", "robolab", "metaworld", "maniskill", "real_franka"):
         assert default_max_turns(env_name) == 40
 
     assert inspect.signature(RLToolkit.__init__).parameters["max_actions_per_call"].default == 4

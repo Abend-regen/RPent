@@ -17,8 +17,8 @@ This guide covers deploying a multi-environment RL-trained RPent VLM policy (spe
 | **`F_T_EE` & Pad TCP** | Unwraps Franka Desk `F_T_EE` (`[0, 0, 0.1034 m, Rz(-45°)]`) to `panda_link8`, then applies dynamic inner-pad midpoint (`0.145..0.165 m`) | Same per arm; wrist eye-on-hand YAMLs auto-bind to `O_T_EE` or `link8` | Exact match with RoboLab DROID + ManiSkill |
 | **Soft-Impedance & `q7` Safety** | Single-pass 6-DoF Slerp `move_pose` (`<= 1.5 cm / 0.055 rad` per step, `>= 80 ms` pacing), `rot_tol=0.15 rad`, commanded pitch-hold, and FR3 `q7` (`±2.8973 rad`) 180° parallel-jaw symmetry folding | Same per arm; idle arm untouched | Eliminates soft-impedance stall & `joint_velocity_violation` |
 | **Cameras (all RGB-D)** | `third_person` (eye-on-base) + `wrist` (eye-on-hand), with `47.5°` oblique top-slab 3D debiasing + RealSense `0xFFFF` metre-depth guard | `overview` (eye-on-base) + `left_wrist` + `right_wrist` (eye-on-hand) | Uncropped `640×480` → `512×384` (`192` tok/img) |
-| **Tools & 3-Tier Workflow** | `view_env` (exclusive), `segment` (SAM3) + `back_project` (`real_robot_filter()` MAD `3.5σ` + 1px erosion; up to `8` read calls/turn via `execute_readonly_batch`), `execute_actions` (`max_actions=4`, exclusive) | Same with `arm: "left" \| "right"` — **no `finish` tool** | Exact `rpent-harness-v2` 4-tool RL schema (`max_parallel_read_calls=8`, `max_turns=40`) |
-| **SGLang Parsing & Budgets** | Supports OpenAI `tool_calls` (`--tool-call-parser qwen3_coder`) **and** raw `<think>` + `<tool_call><function=...>` fallback; CLI `--max-response-tokens` (`8192` RL ckpt / `16384` Base), `600s` HTTP timeout | Same | 100% `Qwen35ToolCallParser` parity |
+| **Tools & 3-Tier Workflow** | `view_env` (exclusive), `segment` (SAM3) + `back_project` (`real_robot_filter()` MAD `3.5σ` + 1px erosion; up to `8` read calls/turn via `execute_readonly_batch`), `execute_actions` (`max_actions=4`, exclusive) | Same with `arm: "left" \| "right"` — **no `finish` tool** | Exact `rpent-harness-v2` 4-tool RL schema (`max_parallel_read_calls=8`, `max_turns=40` single / `50` dual) |
+| **SGLang Parsing & Budgets** | Supports OpenAI `tool_calls` (`--tool-call-parser qwen3_coder`) **and** raw `<think>` + `<tool_call><function=...>` fallback; unified sampling (`T=1.0, top_p=0.95, top_k=20, seed=null`), dynamic compaction (`48k/65k`, `keep=6/2/2`), CLI `--max-response-tokens 8192`, `600s` HTTP timeout | Same | 100% `rollout.py` & `Qwen35ToolCallParser` parity |
 
 > **Important branch isolation note**: Checkpoints trained under the earlier single-tool `harness-v2-rl` workflow (e.g. legacy 120-step) should be evaluated from the `harness-v2-rl` branch (or with `--max-parallel-read-calls 1`), whereas checkpoints trained under `rpent-harness-v2` (e.g. `Qwen3.8-27B-V2-Stage1-Step80`+) should be evaluated with the default `--max-parallel-read-calls 8` on this branch.
 
@@ -114,11 +114,10 @@ bash tools/rl/real_franka/run_eval.sh \
   --config /path/to/rl_dual.yaml \
   --task "Hand over the cube from the right arm to the left arm."
 
-# 4) Qwen3.8-27B Base model (MUST use >= 16384 tokens/turn to prevent thinking truncation!)
+# 4) Qwen3.8-27B Base model (unified 8192 tok/turn default; override with --max-response-tokens if needed)
 bash tools/rl/real_franka/run_eval.sh \
   --model base --arm right --reset \
   --config /path/to/rl_single_right.yaml \
-  --max-response-tokens 16384 \
   --task "Pick up the red cube and place it onto the white plate."
 ```
 
@@ -134,7 +133,7 @@ Every item below was hit and resolved on physical dual-FR3 + Robotiq 2F-85 + 3×
 | Symptom / Failure | Root Cause | Fix & Operational Guidance |
 | :--- | :--- | :--- |
 | **SGLang crashes on A100 during CUDA graph capture with `FileNotFoundError: 'ninja'`** | Invoking `/opt/venv/reason/bin/python` directly without adding the venv `bin/` and `/usr/local/cuda/bin` to `PATH` breaks FlashInfer JIT compilation on SM80. | Fixed in `tools/rl/real_franka/launch_sglang_tp4.sh`, which automatically prepends `$(dirname $PYTHON_BIN)` and `/usr/local/cuda/bin` to `PATH`. |
-| **`Base` model truncates mid-`<think>` with zero tool calls** | Base `Qwen3.8-27B` reasons much longer than RL-trained checkpoints (`6k–14k` tokens/turn); `max_tokens=8192` cuts off before `<tool_call>`. | Pass `--max-response-tokens 16384` for `Base` (default in `run_eval.sh --model base`), serve SGLang with `--context-length 98304`, and keep `httpx.Client(timeout=600.0)` (enabled in `run_real_franka.py`). |
+| **`Base` model truncates mid-`<think>` with zero tool calls** | Base `Qwen3.8-27B` reasons much longer than RL-trained checkpoints (`6k–14k` tokens/turn); the unified `8192` budget terminates truncated replies as `response_truncated`. | For apples-to-apples RL comparison keep `--max-response-tokens 8192`; for exploratory Base demos, optionally override with `--max-response-tokens 16384` and `--context-length 98304`. |
 | **`libfranka: motion aborted by reflex! ["joint_velocity_violation"]` when commanding `yaw = +90°`** | Right FR3 home sits at `yaw ≈ -94°` with `q7 ≈ +1.56 rad` (mechanical limit `±2.8973 rad`). Driving directly to `yaw = +90°` pushes `q7` toward `+4.63 rad` into the hard stop; unthrottled `move_pose` step increments (`0.14 rad`) also trip reflex limits. | Fixed in `real_franka_common.py` (`resolve_parallel_jaw_orientation` folds 180° around `+Z_tool` into `[-2.8973, +2.8973]` using live `q7`) and `env_server.py` (`move_pose` capped to `<= 1.5 cm / 0.055 rad` per step with `>= 80 ms` pacing). If reflex ever trips, clear error in Franka Desk and run `start_env_server.sh`. |
 | **Hover stalls for `16 × 20s = 320s` and aborts descend (`partial: max_steps`)** | Soft rotational impedance (`40 Nm/rad`) with Robotiq + D435i payload has `0.075–0.11 rad` gravity sag; rigid sim tolerance (`0.04 rad`) + 16-iteration outer retry loop deadlocked, and omitted `orientation_rpy` ratcheted pitch droop. | Fixed in `real_franka_rpc.py` & `real_franka.py`: single-pass 6-DoF Slerp `move_pose`, `position_tolerance_m=0.012`, `rotation_tolerance_rad=0.15`, and persistent `_commanded_rot_gen` pitch-hold across waypoints. |
 | **`back_project` / `segment` X-axis ~1.8–2.0 cm bias on oblique overhead D435i** | Steep overhead tilt (`~47°`) exposes the front vertical face of small cubes, pulling full-mask median `world_xyz` toward the camera (`-X`). | Fixed via `debiased_tabletop_object_center` (top-slab 3D center debiasing) in `real_franka_common.py`. |
