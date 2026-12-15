@@ -17,6 +17,7 @@
 import sys
 import threading
 import time
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
@@ -24,7 +25,8 @@ import numpy as np
 import pytest
 from scipy.spatial.transform import Rotation
 
-from robots.arx5 import cameras, motion, reset
+from robots.arx5 import cameras, hardware, motion, reset
+from robots.arx5.camera_server import CameraFacade
 from robots.arx5.env_client import Arx5EnvClient
 from robots.arx5.env_server import Arx5StatusFacade
 from robots.arx5.observation import (
@@ -92,6 +94,252 @@ def _motion(arm, model):
     return motion.Arx5Motion(arm, model, min_step_m=0.002)
 
 
+@pytest.fixture
+def clock(monkeypatch):
+    timer = SimpleNamespace(now=0.0)
+
+    def advance(dt):
+        timer.now += dt
+
+    timer.advance = advance
+    for module in (motion, hardware):
+        monkeypatch.setattr(module, "monotonic", lambda: timer.now)
+    monkeypatch.setattr(motion, "sleep", advance)
+    return timer
+
+
+@pytest.mark.parametrize(
+    "case", ["enabled", "disabled", "drift", "moving", "gap", "outside"]
+)
+def test_near_miss_requires_recheck(monkeypatch, clock, case):
+    if case == "gap":
+        monkeypatch.setattr(motion, "sleep", lambda dt: clock.advance(0.3))
+    arm = Arm("left")
+    read = arm.get_state
+
+    def feedback():
+        state = read()
+        if case == "moving":
+            state.arm_joint_velocity[0] = 0.10
+        if case == "drift":
+            state.tcp_pose[0] = clock.now * 0.0006
+        return state
+
+    monkeypatch.setattr(arm, "get_state", feedback)
+    controller = motion.Arx5Motion(arm, Model(), early_recheck=case != "disabled")
+    target = arm.xyz + [0.007 if case == "outside" else 0.0048, 0, 0]
+    result = controller._execute(
+        lambda: None, lambda _: False, goal=(target, Rotation.identity())
+    )
+    assert result["status"] == "not_reached" and not result["ok"]
+    assert not result["control"]["ready"]
+    assert controller.progress()["plateau"] is (case in {"enabled", "disabled"})
+    assert 0.6 <= clock.now < 0.8 if case == "enabled" else clock.now >= 4
+    assert not arm.commands
+
+
+@pytest.mark.parametrize(
+    "case", ["contact", "drift", "disabled", "short", "moved", "open"]
+)
+def test_early_contact_does_not_acknowledge_or_replay(monkeypatch, clock, case):
+    arm = Arm("right")
+    sent = []
+
+    def command(values):
+        sent.append(values[0])
+        arm.opening = 4.9 if case == "short" else 2.5
+        if case == "moved":
+            arm.xyz[0] += 0.01
+
+    def advance(dt):
+        clock.advance(dt)
+        if case == "drift":
+            arm.opening -= 0.03 * dt
+
+    monkeypatch.setattr(arm, "command_gripper", command)
+    monkeypatch.setattr(motion, "sleep", advance)
+    ctrl = _motion(arm, Model())
+    result = ctrl.set_gripper(
+        token=ctrl.control_state()["token"],
+        mode="open" if case == "open" else "close",
+        early_recheck=case != "disabled",
+    )
+    assert result["status"] == "not_reached" and not result["control"]["ready"]
+    assert sent == [5.0 if case == "open" else 0.0]
+    assert 0.6 <= clock.now < 0.8 if case == "contact" else clock.now >= 4
+    if case == "contact":
+        assert ctrl.progress()["plateau"]
+
+
+@pytest.mark.parametrize(
+    "case", ["partial", "far", "open", "drift", "closed", "disabled"]
+)
+def test_stationary_early_report_keeps_latch(monkeypatch, clock, case):
+    arm = Arm("right")
+    ctrl = _motion(arm, Model())
+
+    def advance(dt):
+        clock.advance(dt)
+        if case == "drift":
+            arm.opening -= 0.04 * dt
+
+    monkeypatch.setattr(motion, "sleep", advance)
+    if case in {"partial", "far"}:
+        target = arm.xyz + [0.016 if case == "far" else 0.0093, 0, 0]
+        result = ctrl._execute(
+            lambda: None,
+            lambda _: False,
+            goal=(target, Rotation.identity()),
+            early_recheck="partial",
+        )
+    else:
+
+        def opened(values):
+            arm.xyz[0] += 0.003
+            arm.opening = 2.5 if case == "closed" else values[0]
+
+        monkeypatch.setattr(arm, "command_gripper", opened)
+        result = ctrl.set_gripper(
+            token=ctrl.control_state()["token"],
+            mode="open",
+            early_recheck=case != "disabled",
+        )
+    assert not result["ok"] and result["status"] == "not_reached"
+    assert not result["control"]["ready"]
+    assert 0.6 <= clock.now < 0.8 if case in {"partial", "open"} else clock.now >= 4
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["stalled", "rebound", "normal", "legacy", "moving", "hold_failure", "unstable"],
+)
+def test_stall_replaces_pending_target_with_measured_joints(monkeypatch, clock, case):
+    arm = Arm("right")
+    ctrl = _motion(arm, Model())
+    assert ctrl.limits()["hold_on_stall"]
+    start = arm.read_joint_positions()
+    goal = start.copy()
+    goal[0] += 0.022
+    read = arm.get_state
+    hold_time = None
+
+    def feedback():
+        nonlocal hold_time
+        if len(arm.commands) == 2:
+            if hold_time is None:
+                hold_time = clock.now
+            if case == "rebound" and clock.now - hold_time >= 0.09:
+                arm.xyz = start[:3] - [0.002, 0, 0]
+        state = read()
+        if case == "unstable" and hold_time is not None:
+            state.arm_joint_velocity[0] = 0.12
+        if case == "moving" and arm.commands:
+            state.arm_joint_velocity[0] = 0.12
+        return state
+
+    def stream(plan):
+        arm.commands.append(goal.copy())
+        if case == "normal":
+            arm.xyz = goal[:3].copy()
+        clock.now += plan["duration_s"]
+
+    monkeypatch.setattr(arm, "get_state", feedback)
+    monkeypatch.setattr(ctrl, "_stream_path", stream)
+    if case == "hold_failure":
+
+        def failed_hold(*args):
+            raise RuntimeError("hold failed")
+
+        monkeypatch.setattr(arm, "command_joint_position", failed_hold)
+    result = ctrl.move_interpolated_pose(
+        token=ctrl.control_state()["token"],
+        xyz=goal[:3].tolist(),
+        early_recheck="partial" if case == "legacy" else "hold",
+    )
+    if case == "normal":
+        assert result["ok"] and len(arm.commands) == 1
+    elif case == "hold_failure":
+        assert (
+            result["status"] == "execution_unknown" and not result["control"]["ready"]
+        )
+    elif case == "unstable":
+        assert result["status"] == "not_reached" and not result["control"]["ready"]
+        assert result["feedback"]["joint_velocities_rad_s"][0] == 0.12
+        with pytest.raises(RuntimeError, match="stationary hold"):
+            ctrl.acknowledge_unsettled()
+        assert not ctrl.control_state()["ready"] and len(arm.commands) == 2
+    elif case in {"stalled", "rebound"}:
+        assert result["hold_sent"] is True
+        assert result["status"] == "not_reached" and ctrl.progress()["plateau"]
+        np.testing.assert_allclose(arm.commands, [goal, start])
+        expected = start[0] - (0.002 if case == "rebound" else 0)
+        assert result["feedback"]["tcp_xyz_m"][0] == pytest.approx(expected)
+        assert ctrl.acknowledge_unsettled()["ready"]
+        assert len(arm.commands) == 2
+    else:
+        assert result["status"] == "not_reached" and len(arm.commands) == 1
+
+
+def test_linear_speed_limit_preserves_joint_cap_and_preview():
+    arm = Arm("left")
+    before = motion.read_state(arm)
+    with pytest.raises(ValueError, match="path speed"):
+        motion.Arx5Motion(arm, Model(), path_speed_m_s=0.081)
+    ctrl = motion.Arx5Motion(arm, Model(), path_speed_m_s=0.080)
+    assert ctrl.limits()["path_tcp_speed_m_s"] == 0.080
+    assert ctrl.limits()["path_joint_speed_rad_s"] == 0.46
+    for distance, turn in [(0.23, 0), (0.02, 0), (0.02, 0.8)]:
+        xyz = [distance, 0, 0.20]
+        q = Rotation.from_euler("x", turn).as_quat().tolist()
+        plan = ctrl._plan_interpolated_pose(before, xyz, q)
+        preview = ctrl.preview_interpolated_pose(
+            token=ctrl.control_state()["token"], xyz=xyz, quaternion_xyzw=q
+        )
+        assert preview["duration_s"] == pytest.approx(plan["duration_s"])
+        assert preview["goal_joint_margin_deg"] == pytest.approx(
+            np.rad2deg(1.0 - max(distance, 0.20, turn))
+        )
+        ts = np.linspace(0, plan["duration_s"], 1001)
+        phases = [motion._path_phase(t, plan["cruise_time"], plan["ramp"]) for t in ts]
+        joints = plan["curve"](np.asarray(phases) / plan["speed_scale"])
+        velocity = np.abs(np.diff(joints, axis=0)) / np.diff(ts)[:, None]
+        assert np.max(velocity) <= 0.46 + 1e-9
+        assert np.max(velocity[:, 0]) <= 0.080 + 1e-9
+        if distance == 0.23:
+            assert np.max(velocity[:, 0]) == pytest.approx(0.080)
+        else:
+            assert np.max(velocity[:, 0]) < 0.080
+    assert not arm.commands
+
+
+@pytest.mark.parametrize("side", ARMS)
+@pytest.mark.parametrize("sign", [-1, 1])
+@pytest.mark.parametrize("index", range(6))
+def test_one_degree_allowance_only_for_home_start(side, sign, index):
+    arm = Arm(side)
+    ctrl = _motion(arm, Model())
+    token = ctrl.control_state()["token"]
+    home = arm.read_joint_positions().tolist()
+    start = np.array(home)
+    start[index] = sign * (1 + np.deg2rad(1))
+    arm.xyz, arm.xyzrpy = start[:3], start[3:]
+    preview = ctrl.preview_joint_home(token=token, home=home)
+    np.testing.assert_allclose(preview["start_joints_rad"], start)
+    assert preview["home_joints_rad"] == home
+    assert (
+        ctrl.preview_interpolated_pose(
+            token=token, xyz=(arm.xyz + [0.01, 0, 0]).tolist()
+        )["status"]
+        == "joint_limit"
+    )
+    with pytest.raises(ValueError, match="home is outside"):
+        ctrl.preview_joint_home(token=token, home=start.tolist())
+    start[index] += sign * np.deg2rad(0.001)
+    with pytest.raises(ValueError, match="start is outside"):
+        ctrl.preview_joint_home(token=token, home=home)
+    assert not arm.commands
+
+
 def test_dense_preview_validates_full_path_before_command():
     arm = Arm("left")
     controller = _motion(arm, Model())
@@ -140,8 +388,10 @@ def station(monkeypatch):
     identity = np.eye(4).tolist()
     arms = {side: Arm(side) for side in ARMS}
     ports = {side: pick_free_port() for side in ARMS}
+    camera_port = pick_free_port()
     config = ArxConfig.model_validate(
         {
+            "camera_endpoint": f"http://127.0.0.1:{camera_port}",
             "arms": {
                 side: {
                     "endpoint": f"http://127.0.0.1:{ports[side]}",
@@ -163,15 +413,7 @@ def station(monkeypatch):
     monkeypatch.setitem(
         sys.modules, "pyrealsense2", SimpleNamespace(stream=SimpleNamespace(color=1))
     )
-    devices = {name: StubCamera(name) for name in CAMERAS}
     clients, threads = {}, []
-
-    def acquire(**kwargs):
-        return cameras.capture_observation(
-            devices,
-            lambda: {"left": clients["left"].observe(), "right": facade.observe()},
-            **kwargs,
-        )
 
     try:
         for side, arm in arms.items():
@@ -180,7 +422,6 @@ def station(monkeypatch):
                 side,
                 motion=_motion(arm, Model()),
                 allow_joint_home=True,
-                get_observation=acquire if side == "right" else None,
             )
             thread = threading.Thread(
                 target=facade.serve,
@@ -204,6 +445,7 @@ def station(monkeypatch):
 class StubCamera:
     def __init__(self, name):
         self.camera_info = SimpleNamespace(serial_number=name, fps=15)
+        self.index = 0
         self.profile = SimpleNamespace(get_stream=lambda _: self)
 
     def as_video_stream_profile(self):
@@ -213,15 +455,15 @@ class StubCamera:
         return SimpleNamespace(fx=50, fy=50, ppx=4, ppy=4, model="none", coeffs=[0] * 5)
 
     def get_observation(self, **_kwargs):
+        self.index += 1
         return {
-            "frame": np.full((9, 9, 3), [3, 2, 1], dtype=np.uint8),
-            "depth": np.full((9, 9), 0.1, dtype=np.float32),
+            "frame": np.full((9, 9, 3), [3, 2, self.index], dtype=np.uint8),
+            "depth": np.full((9, 9), 0.1 + (self.index - 1) * 0.001, dtype=np.float32),
         }
 
 
-def test_surface_prefers_head_and_accepts_wrist_fallback(station):
-    config, _, clients = station
-    snapshot = SnapshotClient(config, clients["right"]).capture()
+def test_surface_prefers_head_and_accepts_wrist_fallback(snapshots):
+    snapshot = snapshots.capture()
     for depth, expected in ((0.3, "head"), (0, "left_wrist")):
         snapshot.frames["head"].depth_m = np.full_like(
             snapshot.frames["head"].depth_m, depth
@@ -271,22 +513,76 @@ def test_post_action_camera_delivery(station, monkeypatch, produces_fresh_frame)
         assert not delivered
 
 
-def test_capture_service_roundtrip(station):
+@pytest.mark.parametrize("case", ["recover", "frozen_depth", "frozen_rgb"])
+def test_snapshot_retries_repeated_stream_once(station, monkeypatch, case):
+    _, _, clients = station
+    devices = {k: StubCamera(k) for k in CAMERAS}
+    head = devices["head"]
+    read = head.get_observation
+
+    def sample(**kwargs):
+        item = read(**kwargs)
+        if case == "frozen_rgb":
+            item["frame"].fill(1)
+        elif case == "frozen_depth" or head.index == 2:
+            item["depth"].fill(0.1)
+        return item
+
+    monkeypatch.setattr(head, "get_observation", sample)
+    facade = CameraFacade(devices, clients)
+    capture = facade._rpc["env.get_observation"]
+    capture(views=["head"])
+    if case == "frozen_rgb":
+        with pytest.raises(RuntimeError, match="no new RGB"):
+            capture(views=["head"], after_s=time.monotonic())
+    else:
+        result = capture(views=["head"], after_s=time.monotonic())
+        assert set(result["poses"]) == set(ARMS)
+        assert list(result["views"]) == ["head"]
+        data = result["views"]["head"]["depth_m_zlib"]
+        depth = np.frombuffer(zlib.decompress(data), "<f4")
+        assert depth == pytest.approx(0.102 if case == "recover" else 0)
+    assert [devices[k].index for k in CAMERAS] == [3, 0, 0]
+
+
+@pytest.fixture
+def snapshots(station):
+    from urllib.parse import urlsplit
+
     config, _, clients = station
-    client = SnapshotClient(config, clients["right"])
-    snapshot = client.capture()
+    port = urlsplit(config.camera_endpoint).port
+    facade = CameraFacade({name: StubCamera(name) for name in CAMERAS}, clients)
+    thread = threading.Thread(
+        target=facade.serve,
+        kwargs={"transport": "http", "host": "127.0.0.1", "port": port},
+        daemon=True,
+    )
+    thread.start()
+    client = SnapshotClient(config)
+    try:
+        wait_for_ready(client._camera, timeout_s=5)
+        yield client
+    finally:
+        client._camera.call("shutdown")
+        client.close()
+        thread.join(timeout=5)
+    assert not thread.is_alive()
+    assert clients["right"].observe()["arm"] == "right"
+
+
+def test_capture_service_roundtrip(snapshots):
+    snapshot = snapshots.capture()
     assert tuple(snapshot.frames) == CAMERAS
     assert snapshot.frames["head"].depth_m[0, 0] == pytest.approx(0.1)
     assert snapshot.frames["head"].rgb[0, 0].tolist() == [1, 2, 3]
     assert snapshot.j6["left"]["tcp_xyz_m"] == pytest.approx([0, 0, 0.20])
-    fresh = client.capture(after_s=time.monotonic())
+    fresh = snapshots.capture(after_s=time.monotonic())
     assert fresh.observation_id != snapshot.observation_id
     assert fresh.j6["left"]["observed_at_s"] > snapshot.j6["left"]["observed_at_s"]
 
 
-def test_observation_refreshes_after_single_arm_command(station):
-    config, arms, clients = station
-    snapshots = SnapshotClient(config, clients["right"])
+def test_observation_refreshes_after_single_arm_command(station, snapshots):
+    _, arms, clients = station
     initial = snapshots.capture()
     result = clients["left"].command(
         "move_delta", initial.poses["left"], dxyz=[0.03, 0.0, 0.0]
@@ -339,7 +635,8 @@ def test_dual_reset_previews_both_arms_before_opening(station, tmp_path, monkeyp
     ("j5", "dz", "accepted"),
     [
         (0.0164, 0.0, True),  # Small stationary residual seen on the right arm.
-        (0.0200, 0.0, False),  # TCP close, joint configuration outside 1 degree.
+        (np.deg2rad(2.0), 0.0, True),
+        (np.deg2rad(2.01), 0.0, False),  # TCP close, joint outside the reset limit.
         (0.0164, -0.004, False),  # J6 close, tool offset puts TCP outside 5 mm.
     ],
 )
@@ -391,9 +688,15 @@ def test_cancel_holds_active_arm_and_home_preview_sends_nothing(station):
     with ThreadPoolExecutor(max_workers=1) as pool:
         future = pool.submit(client.command, "move_delta", before, dxyz=[0.1, 0.0, 0.0])
         assert arm.dispatched.wait(2)
+        progress = client.call("get_motion_progress", timeout_s=1)
+        assert progress["phase"] in {"streaming", "near_target"}
+        assert progress["motion_id"] and token not in str(progress)
         assert client.call("cancel", token=token)
         result = future.result(timeout=5)
     assert result["status"] == "operator_stopped"
+    assert result["motion_id"] == progress["motion_id"]
+    assert client.call("get_motion_progress")["phase"] == "operator_stopped"
+    assert result["timing_ms"]["total"] >= result["timing_ms"]["stream"] > 0
     assert result["control"]["ready"]
     assert not client.call("cancel", token=token)
 

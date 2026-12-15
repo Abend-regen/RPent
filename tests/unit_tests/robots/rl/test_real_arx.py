@@ -17,7 +17,7 @@
 import json
 import sys
 import zlib
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
 from threading import Thread
 from types import SimpleNamespace
@@ -25,8 +25,9 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import yaml
+from scipy.spatial.transform import Rotation
 
-from robots.arx5.cameras import capture_observation
+from robots.arx5.camera_server import CameraFacade
 from robots.arx5.env_server import Arx5StatusFacade
 from robots.arx5.motion import Arx5Motion
 from robots.rl.envs.real_arx_config import ArxEvaluation
@@ -36,6 +37,27 @@ from rpent.utils.rpc.http_rpc import HttpRpcServer
 from tools.rl import run_real_arx, run_real_franka
 
 _CONFIGS = Path(run_real_arx.__file__).resolve().parents[2] / "robots/rl/configs"
+
+
+def _serve(stack, handler):
+    server = stack.enter_context(HttpRpcServer(("127.0.0.1", 0), handler))
+    Thread(target=server.serve_forever, args=(0.02,), daemon=True).start()
+    stack.callback(server.shutdown)
+    return f"http://127.0.0.1:{server.server_port}"
+
+
+def _toolkit(env, **kwargs):
+    name = "real_dual_arx" if len(env.active) == 2 else "real_arx"
+    return closing(RLToolkit(environment=name, runtime_kwargs={"env": env, **kwargs}))
+
+
+@contextmanager
+def _episode(config, arm, *, allow_motion=True, **kwargs):
+    with (
+        closing(ArxStation(config, arm, "task", allow_motion=allow_motion)) as env,
+        _toolkit(env, **kwargs) as tk,
+    ):
+        yield env, tk
 
 
 @pytest.fixture
@@ -63,9 +85,10 @@ def station(tmp_path):
         }
 
     def dispatch(side, method, args, kwargs):
-        if method == "env.get_observation":
-            assert side == "right"
-            return {"observation_id": "test", "poses": poses, "views": views}
+        if side == "cameras":
+            assert method == "env.get_observation"
+            selected = {name: views[name] for name in kwargs["views"]}
+            return {"observation_id": "test", "poses": poses, "views": selected}
         if method == "env.observe":
             return poses[side]
         if method == "env.preview_interpolated_pose":
@@ -83,17 +106,10 @@ def station(tmp_path):
     ports = {"left": "can1", "right": "can3"}
     with ExitStack() as stack:
         for side, port in ports.items():
-            server = stack.enter_context(
-                HttpRpcServer(
-                    ("127.0.0.1", 0), lambda *args, s=side: dispatch(s, *args)
-                )
-            )
-            Thread(target=server.serve_forever, args=(0.02,), daemon=True).start()
-            stack.callback(server.shutdown)
             base = np.eye(4)
             base[:3, 3] = [0, 0.3 if side == "left" else -0.3, 0.18]
             arms[side] = {
-                "endpoint": f"http://127.0.0.1:{server.server_port}",
+                "endpoint": _serve(stack, lambda *args, s=side: dispatch(s, *args)),
                 "table_from_base": base.tolist(),
             }
             poses[side] = {
@@ -118,7 +134,14 @@ def station(tmp_path):
         config.write_text(yaml.safe_dump(settings))
         (tmp_path / "station.yaml").write_text(
             yaml.safe_dump(
-                {"arms": arms, "cameras": cameras, "j6_to_tcp_m": [0.12, 0, 0]}
+                {
+                    "arms": arms,
+                    "cameras": cameras,
+                    "j6_to_tcp_m": [0.12, 0, 0],
+                    "camera_endpoint": _serve(
+                        stack, lambda *args: dispatch("cameras", *args)
+                    ),
+                }
             )
         )
         yield config, calls, views, poses
@@ -127,42 +150,34 @@ def station(tmp_path):
 @pytest.mark.parametrize("arm", ["left", "right", "dual"])
 def test_actions_and_frames(station, arm):
     config, calls, _, _ = station
-    with closing(ArxStation(config, arm, "test", allow_motion=True)) as env:
-        dual = arm == "dual"
-        with closing(
-            RLToolkit(
-                environment="real_dual_arx" if dual else "real_arx",
-                runtime_kwargs={"env": env},
-            )
-        ) as tk:
-            obs = tk.initial_observation()
-            assert len(obs.images) == (3 if dual else 2)
-            state = obs.data["state"]
-            if dual:
-                state = state["left"]
-            np.testing.assert_allclose(
-                state["pose"]["xyz"], [32, 30 if dual else 0, 10]
-            )
-            assert state["opening"] == 0.5
-            target = {"arm": "left"} if dual else {}
-            tk.execute_tool(
-                "execute_actions",
-                {
-                    "actions": [
-                        {
-                            "action": "move_to",
-                            "xyz": [35, 30 if dual else 0, 10],
-                            **target,
-                        },
-                        {"action": "set_gripper", "opening": 0, **target},
-                    ]
-                },
-            )
-            assert [c[0] for c in calls] == ["left" if dual else arm] * 2
-            np.testing.assert_allclose(calls[0][2]["xyz"], [0.23, 0, 0.1], atol=1e-8)
-            np.testing.assert_allclose(calls[0][2]["quaternion_xyzw"], [0, 0, 0, 1])
-            assert calls[1][2]["mode"] == "close"
-            assert not tk.solved()
+    dual = arm == "dual"
+    with _episode(config, arm) as (_, tk):
+        obs = tk.initial_observation()
+        assert len(obs.images) == (3 if dual else 2)
+        state = obs.data["state"]
+        if dual:
+            state = state["left"]
+        np.testing.assert_allclose(state["pose"]["xyz"], [32, 30 if dual else 0, 10])
+        assert state["opening"] == 0.5
+        target = {"arm": "left"} if dual else {}
+        tk.execute_tool(
+            "execute_actions",
+            {
+                "actions": [
+                    {
+                        "action": "move_to",
+                        "xyz": [35, 30 if dual else 0, 10],
+                        **target,
+                    },
+                    {"action": "set_gripper", "opening": 0, **target},
+                ]
+            },
+        )
+        assert [c[0] for c in calls] == ["left" if dual else arm] * 2
+        np.testing.assert_allclose(calls[0][2]["xyz"], [0.23, 0, 0.1], atol=1e-8)
+        np.testing.assert_allclose(calls[0][2]["quaternion_xyzw"], [0, 0, 0, 1])
+        assert calls[1][2]["mode"] == "close"
+        assert not tk.solved()
 
 
 @pytest.mark.parametrize(
@@ -172,6 +187,60 @@ def test_actions_and_frames(station, arm):
 def test_confirm_command(monkeypatch, answer, accepted):
     monkeypatch.setattr("builtins.input", lambda _: answer)
     assert run_real_arx._confirm("right move_interpolated_pose") is accepted
+
+
+@pytest.mark.parametrize("arm", ["right", "dual"])
+def test_locked_arm_stops_before_initial_capture(station, monkeypatch, arm):
+    config, calls, _, poses = station
+    poses["right"]["control"] = {"ready": False, "token": None}
+    with closing(ArxStation(config, arm, "test", allow_motion=True)) as env:
+        monkeypatch.setattr(
+            env.snapshots, "capture", lambda **kw: pytest.fail("unexpected capture")
+        )
+        with pytest.raises(RuntimeError, match="right motion service not ready"):
+            env.capture()
+    with closing(ArxStation(config, "right", "test")) as env:
+        assert "third_person" in env.capture()
+    with closing(ArxStation(config, "left", "test", allow_motion=True)) as env:
+        assert "third_person" in env.capture()
+    assert not calls
+
+
+@pytest.mark.parametrize(
+    "limits", [{"threshold_multiplier": 3}, {"record_pose_only": True}]
+)
+def test_incompatible_motion_service_is_read_only(station, limits):
+    config, calls, _, poses = station
+    poses["right"]["motion_limits"] = limits
+    with closing(ArxStation(config, "right", "test")) as env:
+        assert "third_person" in env.capture()
+    with closing(ArxStation(config, "right", "test", allow_motion=True)) as env:
+        with pytest.raises(RuntimeError, match="baseline thresholds"):
+            env.capture()
+        with pytest.raises(PermissionError):
+            env.command("right", poses["right"], "set_gripper", mode="close")
+        assert not env.allow_motion
+    assert not calls
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    ["http://127.0.0.1:65536", "http://example.com:8000", "shared", "missing"],
+)
+def test_invalid_camera_service_rejected_offline(station, endpoint):
+    config, calls, _, _ = station
+    path = config.parent / "station.yaml"
+    data = yaml.safe_load(path.read_text())
+    if endpoint == "missing":
+        del data["camera_endpoint"]
+    else:
+        data["camera_endpoint"] = (
+            data["arms"]["right"]["endpoint"] if endpoint == "shared" else endpoint
+        )
+    path.write_text(yaml.safe_dump(data))
+    with pytest.raises(ValueError):
+        run_real_arx.main(["--config", str(config), "--check"])
+    assert not calls
 
 
 def test_check_and_capture(station, tmp_path):
@@ -200,6 +269,7 @@ def test_check_and_capture(station, tmp_path):
 
 def test_arx_template_matches_v2_defaults():
     settings = ArxEvaluation.load(_CONFIGS / "real_arx.example.yaml")
+    assert settings.inference.thinking is True
     for arm in ("single", "dual"):
         example = _CONFIGS / f"real_franka_{arm}.example.yaml"
         shared = yaml.safe_load(example.read_text())["inference"]
@@ -222,7 +292,27 @@ def test_arx_template_matches_v2_defaults():
             assert getattr(settings.inference, key) == shared[key]
 
 
-def test_standalone_trial_and_effective_settings(station, tmp_path, monkeypatch):
+@pytest.fixture
+def inference_calls(monkeypatch):
+    requests, endpoints = [], []
+
+    def response(client, **kwargs):
+        requests.append(kwargs)
+        return {
+            "choices": [
+                {
+                    "message": {"role": "assistant", "content": ""},
+                    "finish_reason": "length",
+                }
+            ]
+        }
+
+    monkeypatch.setattr(run_real_franka, "_call_vlm", response)
+    monkeypatch.setattr(run_real_arx, "_build_sam3_client", endpoints.append)
+    return requests, endpoints
+
+
+def test_standalone_trial_and_effective_settings(station, tmp_path, inference_calls):
     config, calls, _, _ = station
     profile = yaml.safe_load(config.read_text())
     profile.update(arm="dual", task="batch task", station="../station.yaml")
@@ -242,21 +332,7 @@ def test_standalone_trial_and_effective_settings(station, tmp_path, monkeypatch)
     before = batch.read_bytes()
     # There is no implicit overlay from a nearby eval.yaml.
     config.write_text("invalid: true")
-    requests = []
-
-    def response(client, **kwargs):
-        requests.append(kwargs)
-        return {
-            "choices": [
-                {
-                    "message": {"role": "assistant", "content": ""},
-                    "finish_reason": "length",
-                }
-            ]
-        }
-
-    monkeypatch.setattr(run_real_franka, "_call_vlm", response)
-    monkeypatch.setattr(run_real_arx, "_build_sam3_client", lambda url: None)
+    requests, _ = inference_calls
     output = tmp_path / "episode"
     run_real_arx.main(
         [
@@ -300,6 +376,15 @@ def test_standalone_trial_and_effective_settings(station, tmp_path, monkeypatch)
         {"allow_motion": True},
         {"inference": {"thinking": "false"}},
         {"inference": {"topk": 4}},
+        {"inference": {"model_url": "http://127.0.0.1:8001/v1"}},
+        {"inference": {"model_url": "http://127.0.0.1:8001/v1", "model_name": "  "}},
+        {
+            "inference": {
+                "model_url": "http://example.org/v1",
+                "model_name": "custom-vlm",
+            }
+        },
+        {"inference": {"sam3_endpoint": "http://example.org"}},
         {"perception": {"warmup_min_ratio": 0.9}},
         {"motion": {"hover_clearances_m": [0.05, 0.08]}},
         {"motion": {"max_placement_adjustment_m": 30}},
@@ -352,7 +437,7 @@ def test_capture_only_with_configured_model(station, tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("override", [False, True])
-def test_served_model_from_yaml_or_cli(station, tmp_path, monkeypatch, override):
+def test_served_model_from_yaml_or_cli(station, tmp_path, inference_calls, override):
     config, calls, _, _ = station
     cfg = yaml.safe_load(config.read_text())
     cfg["inference"].update(
@@ -377,22 +462,7 @@ def test_served_model_from_yaml_or_cli(station, tmp_path, monkeypatch, override)
                 "http://127.0.0.1:9001",
             ]
         )
-    requests = []
-    endpoints = []
-
-    def response(client, **kwargs):
-        requests.append(kwargs)
-        return {
-            "choices": [
-                {
-                    "message": {"role": "assistant", "content": ""},
-                    "finish_reason": "length",
-                }
-            ]
-        }
-
-    monkeypatch.setattr(run_real_franka, "_call_vlm", response)
-    monkeypatch.setattr(run_real_arx, "_build_sam3_client", endpoints.append)
+    requests, endpoints = inference_calls
     run_real_arx.main(args)
     expected = "custom-vlm" if override else "station-vlm"
     assert endpoints == [
@@ -405,26 +475,6 @@ def test_served_model_from_yaml_or_cli(station, tmp_path, monkeypatch, override)
     assert requests[0]["max_tokens"] == 4096
     assert json.loads((output / "outcome.json").read_text())["model_name"] == expected
     assert not calls
-
-
-@pytest.mark.parametrize(
-    "inference",
-    [
-        {"model_url": "http://127.0.0.1:8001/v1"},
-        {"model_url": "http://127.0.0.1:8001/v1", "model_name": "  "},
-        {"model_url": "http://example.org/v1", "model_name": "custom-vlm"},
-        {"sam3_endpoint": "http://example.org"},
-    ],
-)
-def test_invalid_inference_stops_before_capture(station, tmp_path, inference):
-    config, calls, _, _ = station
-    profile = yaml.safe_load(config.read_text())
-    profile["inference"].update(inference)
-    config.write_text(yaml.safe_dump(profile))
-    output = tmp_path / "episode"
-    with pytest.raises(SystemExit) as error:
-        run_real_arx.main(["--config", str(config), "--output-dir", str(output)])
-    assert error.value.code == 2 and not output.exists() and not calls
 
 
 @pytest.mark.parametrize(
@@ -544,40 +594,37 @@ def test_uncertain_dispatch_is_never_replayed(station, monkeypatch):
 
 def test_stationary_contact_is_partial(station, monkeypatch):
     config, _, _, poses = station
-    with closing(ArxStation(config, "right", "task", allow_motion=True)) as env:
-        with closing(
-            RLToolkit(environment="real_arx", runtime_kwargs={"env": env})
-        ) as tk:
-            control = {"ready": False, "token": None}
+    with _episode(config, "right") as (env, tk):
+        control = {"ready": False, "token": None}
 
-            def state(t):
-                return dict(
-                    poses["right"]["state"],
-                    observed_at_s=t,
-                    gripper_position_rad=1,
-                    joint_velocities_rad_s=[0] * 6,
-                )
+        def state(t):
+            return dict(
+                poses["right"]["state"],
+                observed_at_s=t,
+                gripper_position_rad=1,
+                joint_velocities_rad_s=[0] * 6,
+            )
 
-            replies = iter(
-                [
-                    poses["right"],
-                    {
-                        "status": "not_reached",
-                        "command_sent": True,
-                        "control": control,
-                        "feedback": state(1),
-                    },
-                    dict(poses["right"], control=control, state=state(2)),
-                    poses["right"]["control"],
-                    dict(poses["right"], state=state(3)),
-                ]
-            )
-            monkeypatch.setattr(
-                env.clients["right"].rpc, "call", lambda *a, **kw: next(replies)
-            )
-            result = tk._primitives.set_gripper(0)
-            assert result.data["reason"] == "blocked"
-            assert env.allow_motion and not tk.solved()
+        replies = iter(
+            [
+                poses["right"],
+                {
+                    "status": "not_reached",
+                    "command_sent": True,
+                    "control": control,
+                    "feedback": state(1),
+                },
+                dict(poses["right"], control=control, state=state(2)),
+                poses["right"]["control"],
+                dict(poses["right"], state=state(3)),
+            ]
+        )
+        monkeypatch.setattr(
+            env.clients["right"].rpc, "call", lambda *a, **kw: next(replies)
+        )
+        result = tk._primitives.set_gripper(0)
+        assert result.data["reason"] == "blocked"
+        assert env.allow_motion and not tk.solved()
 
 
 @pytest.mark.parametrize("arm", ["right", "dual"])
@@ -599,15 +646,7 @@ def test_tabletop_center_keeps_low_plate_and_corrects_tall_object(
     expected_x_cm = 0 if base_depth == 0.03 else median_x_cm
     views["head"]["depth_m_zlib"] = np.frombuffer(zlib.compress(depth.tobytes()), "u1")
     dual = arm == "dual"
-    with (
-        closing(ArxStation(config, arm, "test")) as env,
-        closing(
-            RLToolkit(
-                environment="real_dual_arx" if dual else "real_arx",
-                runtime_kwargs={"env": env},
-            )
-        ) as tk,
-    ):
+    with _episode(config, arm, allow_motion=False) as (_, tk):
         tk.initial_observation()
         result = tk.execute_tool(
             "back_project",
@@ -644,23 +683,17 @@ def test_wrist_pose_uses_measured_j6_without_tcp_offset(station):
 
 def test_refused_confirmation_stops_whole_batch(station):
     config, calls, _, _ = station
-    with closing(ArxStation(config, "right", "task", allow_motion=True)) as env:
-        with closing(
-            RLToolkit(
-                environment="real_arx",
-                runtime_kwargs={"env": env, "confirm_move_fn": lambda command: False},
-            )
-        ) as tk:
-            tk.execute_tool(
-                "execute_actions",
-                {
-                    "actions": [
-                        {"action": "set_gripper", "opening": 1},
-                        {"action": "move_to", "xyz": [30, 0, 10]},
-                    ]
-                },
-            )
-            assert tk._primitives.ended and not tk.solved()
+    with _episode(config, "right", confirm_move_fn=lambda command: False) as (_, tk):
+        tk.execute_tool(
+            "execute_actions",
+            {
+                "actions": [
+                    {"action": "set_gripper", "opening": 1},
+                    {"action": "move_to", "xyz": [30, 0, 10]},
+                ]
+            },
+        )
+        assert tk._primitives.ended and not tk.solved()
     assert not calls
 
 
@@ -695,42 +728,38 @@ def test_official_motion_over_http(station, monkeypatch):
             as_video_stream_profile=lambda: SimpleNamespace(get_intrinsics=lambda: intr)
         )
     )
+    count = iter(range(1, 100))
+
+    def next_frame(**kwargs):
+        i = next(count)
+        frame = np.full((48, 64, 3), [1, 2, 3], dtype=np.uint8)
+        frame[-1, -1, 0] = i
+        return {"frame": frame, "depth": np.full((48, 64), 1 + i * 0.001)}
+
     cameras = {
         name: SimpleNamespace(
             camera_info=SimpleNamespace(serial_number=name, fps=30),
             profile=profile,
-            get_observation=lambda **kw: {
-                "frame": np.full((48, 64, 3), [1, 2, 3], dtype=np.uint8),
-                "depth": np.ones((48, 64)),
-            },
+            get_observation=next_frame,
         )
         for name in views
     }
 
-    def snapshot(after_s=None):
-        return capture_observation(
-            cameras,
-            lambda: {"left": poses["left"], "right": facade.observe()},
-            after_s=after_s,
-        )
-
-    facade = Arx5StatusFacade(
-        arm, "right", motion=Arx5Motion(arm, None), get_observation=snapshot
-    )
+    facade = Arx5StatusFacade(arm, "right", motion=Arx5Motion(arm, None))
     with ExitStack() as stack:
-        server = stack.enter_context(HttpRpcServer(("127.0.0.1", 0), facade._dispatch))
-        Thread(target=server.serve_forever, args=(0.02,), daemon=True).start()
-        stack.callback(server.shutdown)
         path = config.parent / "station.yaml"
         cfg = yaml.safe_load(path.read_text())
-        cfg["arms"]["right"]["endpoint"] = f"http://127.0.0.1:{server.server_port}"
+        cfg["arms"]["right"]["endpoint"] = _serve(stack, facade._dispatch)
+        camera = CameraFacade(
+            cameras,
+            {"left": SimpleNamespace(observe=lambda: poses["left"]), "right": facade},
+        )
+        cfg["camera_endpoint"] = _serve(stack, camera._dispatch)
         path.write_text(yaml.safe_dump(cfg))
         env = stack.enter_context(
             closing(ArxStation(config, "right", "test", allow_motion=True))
         )
-        tk = stack.enter_context(
-            closing(RLToolkit(environment="real_arx", runtime_kwargs={"env": env}))
-        )
+        tk = stack.enter_context(_toolkit(env))
         before = env.observe("right")
         result = tk._primitives.move_to(xyz=[0.32, 0, 0.10])
         assert result.data["status"] == "ok"
@@ -743,33 +772,30 @@ def test_official_motion_over_http(station, monkeypatch):
 
 def test_ik_midpoint_stops_before_grasp(station, monkeypatch):
     config, calls, _, _ = station
-    with closing(ArxStation(config, "right", "test", allow_motion=True)) as env:
-        with closing(
-            RLToolkit(environment="real_arx", runtime_kwargs={"env": env})
-        ) as tk:
+    with _episode(config, "right") as (env, tk):
 
-            def midpoint(method, before, **kwargs):
-                calls.append(method)
-                return {
-                    "ok": True,
-                    "status": "completed_ik_half_step",
-                    "goal_reached": False,
-                    "control": before["control"],
-                    "command_sent": True,
-                }
+        def midpoint(method, before, **kwargs):
+            calls.append(method)
+            return {
+                "ok": True,
+                "status": "completed_ik_half_step",
+                "goal_reached": False,
+                "control": before["control"],
+                "command_sent": True,
+            }
 
-            monkeypatch.setattr(env.clients["right"], "command", midpoint)
-            result = tk.execute_tool(
-                "execute_actions",
-                {
-                    "actions": [
-                        {"action": "move_to", "xyz": [35, 0, 10]},
-                        {"action": "set_gripper", "opening": 0},
-                    ]
-                },
-            )
-            assert calls == ["move_interpolated_pose"]
-            assert result.data["executed_count"] == 1
+        monkeypatch.setattr(env.clients["right"], "command", midpoint)
+        result = tk.execute_tool(
+            "execute_actions",
+            {
+                "actions": [
+                    {"action": "move_to", "xyz": [35, 0, 10]},
+                    {"action": "set_gripper", "opening": 0},
+                ]
+            },
+        )
+        assert calls == ["move_interpolated_pose"]
+        assert result.data["executed_count"] == 1
 
 
 @pytest.mark.parametrize(
@@ -788,7 +814,6 @@ def test_ik_midpoint_stops_before_grasp(station, monkeypatch):
 def test_preview_before_confirmation(
     station, monkeypatch, first, second, opening, explicit, symmetry, sent
 ):
-    from scipy.spatial.transform import Rotation
 
     config, calls, _, poses = station
     poses["right"]["state"]["gripper_position_rad"] = opening
@@ -813,14 +838,8 @@ def test_preview_before_confirmation(
             return {"status": status, "failed_segment": 2}
 
         monkeypatch.setattr(client, "call", call)
-        with closing(
-            RLToolkit(
-                environment="real_arx",
-                runtime_kwargs={
-                    "env": env,
-                    "confirm_move_fn": lambda text: prompts.append(text) is None,
-                },
-            )
+        with _toolkit(
+            env, confirm_move_fn=lambda text: prompts.append(text) is None
         ) as tk:
             result = tk._primitives.move_to(
                 xyz=[0.187, 0.28, -0.05],
@@ -866,9 +885,7 @@ def test_rejected_preview_stops_before_gripper(station, monkeypatch):
             "preview_pose",
             lambda *a, **kw: {"status": "ik_rejected", "failed_segment": 4},
         )
-        with closing(
-            RLToolkit(environment="real_arx", runtime_kwargs={"env": env})
-        ) as tk:
+        with _toolkit(env) as tk:
             result = tk.execute_tool(
                 "execute_actions",
                 {
@@ -903,14 +920,8 @@ def test_rejected_replan_after_confirmation_does_not_retry(station, monkeypatch)
 
     with closing(ArxStation(config, "right", "task", allow_motion=True)) as env:
         monkeypatch.setattr(env.clients["right"], "command", reject)
-        with closing(
-            RLToolkit(
-                environment="real_arx",
-                runtime_kwargs={
-                    "env": env,
-                    "confirm_move_fn": lambda text: events.append("confirm") is None,
-                },
-            )
+        with _toolkit(
+            env, confirm_move_fn=lambda text: events.append("confirm") is None
         ) as tk:
             result = tk._primitives.move_to(
                 xyz=[0.187, 0.28, -0.05], orientation_rpy=[3.1416, 0, 0]
@@ -1025,14 +1036,7 @@ def test_mask_quality_is_visible_in_single_and_batched_measurements(
     _set_depth(views["head"], depth)
     detection = SimpleNamespace(found=True, mask=mask, box=None)
     sam = SimpleNamespace(segment=lambda *a, **kw: detection)
-    with (
-        closing(ArxStation(config, "right", "task")) as env,
-        closing(
-            RLToolkit(
-                environment="real_arx", runtime_kwargs={"env": env, "sam3_client": sam}
-            )
-        ) as tk,
-    ):
+    with _episode(config, "right", allow_motion=False, sam3_client=sam) as (_, tk):
         tk.initial_observation()
         seg = ("segment", {"prompt": "plate"})
         first = tk.execute_tool(*seg)
@@ -1068,7 +1072,6 @@ def test_mask_quality_is_visible_in_single_and_batched_measurements(
 def test_hover_preview_never_dispatches_or_changes_request(
     station, monkeypatch, arm, case
 ):
-    from scipy.spatial.transform import Rotation
 
     config, calls, views, poses = station
     if case == "custom":
@@ -1088,19 +1091,9 @@ def test_hover_preview_never_dispatches_or_changes_request(
     confirms = []
     dual = arm == "dual"
     side = {"arm": "right"} if dual else {}
-    with (
-        closing(ArxStation(config, arm, "task", allow_motion=True)) as env,
-        closing(
-            RLToolkit(
-                environment="real_dual_arx" if dual else "real_arx",
-                runtime_kwargs={
-                    "env": env,
-                    "sam3_client": sam,
-                    "confirm_move_fn": lambda msg: confirms.append(msg),
-                },
-            )
-        ) as tk,
-    ):
+    with _episode(
+        config, arm, sam3_client=sam, confirm_move_fn=lambda msg: confirms.append(msg)
+    ) as (env, tk):
 
         def preview(name, **params):
             assert name == "preview_interpolated_pose" and params["token"] == "right"
@@ -1183,8 +1176,6 @@ def test_hover_preview_never_dispatches_or_changes_request(
     ],
 )
 def test_pose_recheck_verifies_feedback_without_resending(station, monkeypatch, case):
-    from scipy.spatial.transform import Rotation
-
     config, calls, _, poses = station
     original = poses["right"]
     opening = 2.5 if case == "loaded" else 5.0
@@ -1196,10 +1187,7 @@ def test_pose_recheck_verifies_feedback_without_resending(station, monkeypatch, 
         0,
         {"low": -0.12, "descent": 0.02}.get(case, 0.1),
     ]
-    with (
-        closing(ArxStation(config, "right", "task", allow_motion=True)) as env,
-        closing(RLToolkit(environment="real_arx", runtime_kwargs={"env": env})) as tk,
-    ):
+    with _episode(config, "right") as (env, tk):
         # A 0.029 rad rotation at 120 mm displaces the TCP by about 3.5 mm.
         def state(t):
             delta = {"position": 0.006, "tcp": 0.002}.get(case, 0.0)
@@ -1342,12 +1330,7 @@ def test_recheck_low_lift_only_after_verified_release(station, monkeypatch, case
         assert method == "env.acknowledge_unsettled"
         return reading["control"]
 
-    with (
-        closing(ArxStation(config, "dual", "task", allow_motion=True)) as env,
-        closing(
-            RLToolkit(environment="real_dual_arx", runtime_kwargs={"env": env})
-        ) as tk,
-    ):
+    with _episode(config, "dual") as (env, tk):
         for client in env.clients.values():
             monkeypatch.setattr(client.rpc, "call", rpc)
         if case != "no_release":
@@ -1420,21 +1403,13 @@ def test_placement_depth_before_motion(station, monkeypatch, case):
     previews = []
     sent = []
     side = "right"
-    with (
-        closing(ArxStation(config, "dual", "task", allow_motion=True)) as env,
-        closing(
-            RLToolkit(
-                environment="real_dual_arx",
-                runtime_kwargs={
-                    "env": env,
-                    "confirm_move_fn": lambda msg: (
-                        confirmations.append(msg)
-                        or (case != "cancel" or "set_gripper" in msg)
-                    ),
-                },
-            )
-        ) as tk,
-    ):
+    with _episode(
+        config,
+        "dual",
+        confirm_move_fn=lambda msg: (
+            confirmations.append(msg) or (case != "cancel" or "set_gripper" in msg)
+        ),
+    ) as (env, tk):
         primitives = tk._primitives
         down = np.diag([1.0, -1.0, -1.0])
 
@@ -1446,11 +1421,7 @@ def test_placement_depth_before_motion(station, monkeypatch, case):
                 "gripper_position_rad": opening,
             }
 
-        loopback = env.clients[side].rpc.call
-
         def rpc(method, **kwargs):
-            if method == "env.get_observation":
-                return loopback(method, **kwargs)
             params = kwargs.get("kwargs", {})
             if method == "env.observe":
                 return poses[side]
@@ -1696,8 +1667,6 @@ def test_loaded_travel_recheck(station, monkeypatch, case):
     ],
 )
 def test_retried_hover_uses_verified_orientation(station, monkeypatch, case):
-    from scipy.spatial.transform import Rotation
-
     config, calls, views, poses = station
     dual = case in {"dual", "other_arm"}
     side = {"arm": "right"} if dual else {}
@@ -1711,23 +1680,12 @@ def test_retried_hover_uses_verified_orientation(station, monkeypatch, case):
     )
     previews = []
     confirms = []
-    with (
-        closing(
-            ArxStation(config, "dual" if dual else "right", "task", allow_motion=True)
-        ) as env,
-        closing(
-            RLToolkit(
-                environment="real_dual_arx" if dual else "real_arx",
-                runtime_kwargs={
-                    "env": env,
-                    "sam3_client": sam,
-                    "confirm_move_fn": lambda msg: (
-                        confirms.append(msg) or case != "cancel"
-                    ),
-                },
-            )
-        ) as tk,
-    ):
+    with _episode(
+        config,
+        "dual" if dual else "right",
+        sam3_client=sam,
+        confirm_move_fn=lambda msg: confirms.append(msg) or case != "cancel",
+    ) as (env, tk):
         tk.initial_observation()
         tk.execute_tool("segment", {"prompt": "cube"})
         client = env.clients["right"]
@@ -1898,8 +1856,6 @@ def test_open_travel_allows_more_vertical_error(station, monkeypatch, dx, dz, ac
     ["return", "dual", "fallback", "denied", "hover", "loaded", "disabled", "hold"],
 )
 def test_return_prefers_short_equivalent_wrist_turn(station, monkeypatch, case):
-    from scipy.spatial.transform import Rotation
-
     config, calls, _, poses = station
     dual = case == "dual"
     side = "left" if dual else "right"
@@ -1936,16 +1892,8 @@ def test_return_prefers_short_equivalent_wrist_turn(station, monkeypatch, case):
             return {"status": "prepared"}
 
         monkeypatch.setattr(client, "call", call)
-        with closing(
-            RLToolkit(
-                environment="real_dual_arx" if dual else "real_arx",
-                runtime_kwargs={
-                    "env": env,
-                    "confirm_move_fn": lambda prompt: (
-                        confirmations.append(prompt) is None
-                    ),
-                },
-            )
+        with _toolkit(
+            env, confirm_move_fn=lambda prompt: confirmations.append(prompt) is None
         ) as tk:
             if case == "hover":
                 monkeypatch.setattr(
@@ -2011,8 +1959,6 @@ def test_return_prefers_short_equivalent_wrist_turn(station, monkeypatch, case):
     "case", ["held", "pure_turn", "disabled", "rejected", "declined"]
 )
 def test_transport_resolves_equivalent_target_once(station, monkeypatch, case):
-    from scipy.spatial.transform import Rotation
-
     config, calls, _, poses = station
     reading = poses["right"]
     prompts = []
@@ -2045,18 +1991,11 @@ def test_transport_resolves_equivalent_target_once(station, monkeypatch, case):
             return original(name, **kw)
 
         monkeypatch.setattr(client, "call", call)
-        with closing(
-            RLToolkit(
-                environment="real_arx",
-                runtime_kwargs={
-                    "env": env,
-                    "confirm_move_fn": lambda msg: (
-                        prompts.append(msg)
-                        or case != "declined"
-                        or "set_gripper" in msg
-                    ),
-                },
-            )
+        with _toolkit(
+            env,
+            confirm_move_fn=lambda msg: (
+                prompts.append(msg) or case != "declined" or "set_gripper" in msg
+            ),
         ) as tk:
             prim = tk._primitives
             assert prim.set_gripper(0).data["reason"] == "blocked"
@@ -2104,8 +2043,6 @@ def test_transport_resolves_equivalent_target_once(station, monkeypatch, case):
     ],
 )
 def test_return_uses_this_arms_initial_pose_in_one_move(station, monkeypatch, case):
-    from scipy.spatial.transform import Rotation
-
     config, calls, _, poses = station
     prompts = []
     previews = []
@@ -2131,16 +2068,8 @@ def test_return_uses_this_arms_initial_pose_in_one_move(station, monkeypatch, ca
             )
 
         set_pose(origin, start)
-        with closing(
-            RLToolkit(
-                environment="real_dual_arx" if dual else "real_arx",
-                runtime_kwargs={
-                    "env": env,
-                    "confirm_move_fn": lambda msg: (
-                        prompts.append(msg) or case != "cancel"
-                    ),
-                },
-            )
+        with _toolkit(
+            env, confirm_move_fn=lambda msg: prompts.append(msg) or case != "cancel"
         ) as tk:
             set_pose(
                 origin
@@ -2263,15 +2192,7 @@ def test_cropped_circular_rim_center_and_depth(station, arm):
     _set_depth(camera, np.where(radius >= 20, 0.48, 0.5))
     detection = SimpleNamespace(found=True, mask=mask, box=None)
     sam = SimpleNamespace(segment=lambda *a, **kw: detection)
-    with (
-        closing(ArxStation(config, arm, "task")) as env,
-        closing(
-            RLToolkit(
-                environment="real_arx" if arm == "right" else "real_dual_arx",
-                runtime_kwargs={"env": env, "sam3_client": sam},
-            )
-        ) as tk,
-    ):
+    with _episode(config, arm, allow_motion=False, sam3_client=sam) as (_, tk):
         tk.initial_observation()
         seg = ("segment", {"prompt": "blue dish"})
         first = tk.execute_tool(*seg)

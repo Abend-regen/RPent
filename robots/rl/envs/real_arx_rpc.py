@@ -133,7 +133,7 @@ class ArxStation:
             raise ValueError("Expected distinct loopback HTTP ports on the ARX5 host")
         self.calibration = self._check_calibration()
         self.clients = {s: Arx5EnvClient(s, cfg.arms[s]) for s in self.bases}
-        self.snapshots = SnapshotClient(cfg, self.clients["right"])
+        self.snapshots = SnapshotClient(cfg, tuple(self.views.values()))
         self.allow_motion = allow_motion
         self.after_s: float | None = None
 
@@ -203,6 +203,7 @@ class ArxStation:
 
     def close(self) -> None:
         """Release client resources without stopping station services."""
+        self.snapshots.close()
         for client in self.clients.values():
             client.close()
 
@@ -215,6 +216,16 @@ class ArxStation:
             or reading["can_port"] != self.can_ports[side]
         ):
             raise ValueError(f"Unexpected X5-2023 controller for {side}")
+        if self.allow_motion and side in self.active:
+            limits = reading.get("motion_limits", {})
+            if (
+                limits.get("record_pose_only", False)
+                or limits.get("threshold_multiplier", 1) != 1
+            ):
+                self.allow_motion = False
+                raise RuntimeError(
+                    f"{side} requires endpoint verification and baseline thresholds for RL motion, got {limits}"
+                )
 
     def observe(self, side: str) -> dict:
         """Read fresh state and the one-use token belonging to this arm."""
@@ -225,7 +236,15 @@ class ArxStation:
         return reading
 
     def capture(self) -> dict:
-        """Read synchronized RGB-D and measured J6 feedback from the right service."""
+        """Read the selected RGB-D views."""
+        return self.capture_with_poses()[0]
+
+    def capture_with_poses(self) -> tuple[dict, dict]:
+        """Pair images with the same validated poses used for wrist calibration."""
+        # Check the arm services before requesting the first RGB-D snapshot.
+        if self.allow_motion and not self._warmed_up:
+            for side in self.active:
+                self._motion_token(side, self.observe(side))
         after_s = self.after_s
         policy = self.perception
         for attempt in range(1, policy.warmup_attempts + 1):
@@ -255,7 +274,7 @@ class ArxStation:
                     },
                 )
             if self._warmed_up:
-                return frames
+                return frames, sample.poses
             logger.info(
                 "ARX5 initial depth valid ratios (attempt %s) %s", attempt, ratios
             )
@@ -268,7 +287,7 @@ class ArxStation:
                         f"Expected at least {policy.warmup_min_ratio:g} fraction of valid initial depth per camera, got {ratios}"
                     )
                 self._warmed_up = True
-                return frames
+                return frames, sample.poses
             after_s = time.monotonic()
             time.sleep(policy.warmup_delay_s)
 

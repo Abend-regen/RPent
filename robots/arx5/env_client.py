@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
+from robots.arx5.thresholds import BASELINE, contact_candidate
 from rpent.tools.toolkit import current_tool_operation
 from rpent.utils.rpc import make_rpc_client
 from rpent.utils.rpc.rpc_client import RpcError
@@ -135,6 +136,8 @@ class Arx5EnvClient:
         gripper_mode: str | None,
         opening_before: float,
         gripper_limits: tuple[float, float],
+        samples: dict[str, dict] | None = None,
+        stationary_partial: Callable[[dict], bool] | None = None,
     ) -> dict:
         """Confirm a known timeout using stationary, continuous hardware feedback."""
         feedback = result.get("feedback")
@@ -149,6 +152,8 @@ class Arx5EnvClient:
         except (OSError, RpcError):
             return result
         state = current["state"]
+        if samples is not None:
+            samples["before_ack"] = state
         if (
             current["control"] != result["control"]
             or state["observed_at_s"] <= feedback["observed_at_s"]
@@ -158,7 +163,10 @@ class Arx5EnvClient:
         open_rad, closed_rad = gripper_limits
 
         def settled_status(reading: dict) -> str | None:
-            if not np.max(np.abs(reading["joint_velocities_rad_s"])) <= 0.08:
+            if (
+                not np.max(np.abs(reading["joint_velocities_rad_s"]))
+                <= BASELINE.stationary_rad_s
+            ):
                 return None
             if pose_reached is not None:
                 return "completed_within_tolerance" if pose_reached(reading) else None
@@ -166,16 +174,13 @@ class Arx5EnvClient:
             if gripper_mode == "open":
                 return (
                     "opened_after_stationary_recheck"
-                    if abs(opening - open_rad) <= 0.10
+                    if abs(opening - open_rad) <= BASELINE.gripper_endpoint_rad
                     else None
                 )
             if gripper_mode == "close":
-                if abs(opening - closed_rad) <= 0.10:
+                if abs(opening - closed_rad) <= BASELINE.gripper_endpoint_rad:
                     return "closed_grasp_unconfirmed"
-                if (
-                    closed_rad + 0.10 < opening < open_rad - 0.30
-                    and opening_before - opening >= 0.15
-                ):
+                if contact_candidate(opening, opening_before, open_rad, closed_rad):
                     return "stationary_contact"
                 return None
             return None
@@ -186,9 +191,22 @@ class Arx5EnvClient:
             and abs(opening - feedback["gripper_position_rad"]) > 0.15
         ):
             return result
+
+        def can_pause(sample: dict) -> bool:
+            return (
+                stationary_partial is not None
+                and np.max(np.abs(sample["joint_velocities_rad_s"]))
+                <= BASELINE.stationary_rad_s
+                and stationary_partial(sample)
+            )
+
         status = settled_status(state)
-        if status is None:
-            return result
+        if status is None or (
+            stationary_partial is not None and settled_status(feedback) != status
+        ):
+            if not (can_pause(feedback) and can_pause(state)):
+                return result
+            status = "stationary_partial"
         # Once the unlock RPC leaves, only a verified post-unlock read clears this latch.
         self._uncertain = True
         try:
@@ -202,21 +220,26 @@ class Arx5EnvClient:
                 "error": str(exc),
             }
         settled = verified["state"]
+        if samples is not None:
+            samples["after_ack"] = settled
         if (
             verified["control"] != rearmed
             or not rearmed["ready"]
             or settled["observed_at_s"] <= state["observed_at_s"]
-            or settled_status(settled) != status
             or (
                 gripper_mode is not None
                 and abs(settled["gripper_position_rad"] - opening) > 0.15
             )
         ):
             return {**result, "status": "execution_unknown", "ok": False}
+        if settled_status(settled) != status:
+            if not (can_pause(feedback) and can_pause(state) and can_pause(settled)):
+                return {**result, "status": "execution_unknown", "ok": False}
+            status = "stationary_partial"
         self._uncertain = False
         return {
             **result,
-            "ok": True,
+            "ok": status != "stationary_partial",
             "status": status,
             "feedback": settled,
             "control": rearmed,

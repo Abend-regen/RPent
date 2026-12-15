@@ -73,6 +73,7 @@ class RealArxRLPrimitives(RecordedPerception):
         self.motion = env.motion
         self._confirm_move_fn = confirm_move_fn
         self._done = False
+        self._recording: tuple[dict, dict] | None = None
         self._hover: dict[str, _Hover] = {}
         self._initial_poses: dict[str, tuple[np.ndarray, np.ndarray]] = {}
         self._grasps: dict[str, tuple[np.ndarray, float]] = {}
@@ -193,6 +194,22 @@ class RealArxRLPrimitives(RecordedPerception):
     def _pose(self, side: str, reading: dict) -> tuple[np.ndarray, np.ndarray]:
         return self.env.tcp_pose(side, pose_matrix(reading["state"]))
 
+    def record_observation(self, **kwargs):
+        """Share poses only within one recording. Commands always read a fresh token."""
+        self._recording = self.env.capture_with_poses()
+        try:
+            return super().record_observation(**kwargs)
+        finally:
+            self._recording = None
+
+    @staticmethod
+    def _opening(reading: dict, state: dict) -> float:
+        closed = reading["gripper_closed_rad"]
+        width = (state["gripper_position_rad"] - closed) / (
+            reading["gripper_open_rad"] - closed
+        )
+        return round(float(np.clip(width, 0, 1)), 3)
+
     def robot_state(self) -> dict:
         """Report grasp poses and normalized measured motor openings."""
         result = {
@@ -200,20 +217,18 @@ class RealArxRLPrimitives(RecordedPerception):
             "table_height_above_base_m": self.coordinates.table_height_m,
         }
         for side in self.env.active:
-            reading = self.env.observe(side)
+            reading = (
+                self._recording[1][side] if self._recording else self.env.observe(side)
+            )
             xyz, rotation = self._pose(side, reading)
             if not self._steps and self.env_steps == 0:
                 self._initial_poses.setdefault(side, (xyz, rotation))
-            closed = reading["gripper_closed_rad"]
-            opening = (reading["state"]["gripper_position_rad"] - closed) / (
-                reading["gripper_open_rad"] - closed
-            )
             arm_state = {
                 "pose": {
                     "xyz": self.coordinates.points(xyz).round(4).tolist(),
                     "orientation_rpy": rpy_of(rotation),
                 },
-                "opening": round(float(np.clip(opening, 0, 1)), 3),
+                "opening": self._opening(reading, reading["state"]),
             }
             if len(self.env.active) == 1:
                 result.update(arm_state)
@@ -223,7 +238,7 @@ class RealArxRLPrimitives(RecordedPerception):
 
     def capture_all(self) -> dict:
         """Share a single RGB-D acquisition across the selected views."""
-        return self.env.capture()
+        return self._recording[0] if self._recording else self.env.capture()
 
     def _side(self, arm: str | None) -> str:
         if len(self.env.active) == 1 and arm is None:

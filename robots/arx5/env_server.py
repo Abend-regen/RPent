@@ -17,19 +17,18 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import ExitStack, closing
-from functools import partial, wraps
+from functools import wraps
 from pathlib import Path
 from threading import Lock
+from time import monotonic
 from typing import TYPE_CHECKING, Any, Literal
 
 from robots.arx5.hardware import open_arm, read_state
+from robots.arx5.thresholds import BASELINE
 from rpent.utils.rpc.main_thread_serve import MainThreadServeMixin
 from rpent.utils.rpc.rpc_facade import RpcFacade
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
-
     from rlinf.robotics.parts.arms.arx5 import ARX5Arm
 
     from robots.arx5.motion import Arx5Motion
@@ -45,7 +44,6 @@ class Arx5StatusFacade(MainThreadServeMixin, RpcFacade):
         *,
         motion: Arx5Motion | None = None,
         allow_joint_home: bool = False,
-        get_observation: Callable[..., dict] | None = None,
     ) -> None:
         super().__init__()
         self._motion = motion
@@ -66,9 +64,6 @@ class Arx5StatusFacade(MainThreadServeMixin, RpcFacade):
         self._rpc.update(
             {"env.get_env_meta": self.get_env_meta, "env.observe": self.observe}
         )
-
-        if get_observation is not None:
-            self._rpc["env.get_observation"] = get_observation
 
         if motion is not None:
             self._rpc.update(
@@ -103,9 +98,29 @@ class Arx5StatusFacade(MainThreadServeMixin, RpcFacade):
                 self._active_token = token
                 if token == self._cancelled_token:
                     motion.cancel_event.set()
+            started = monotonic()
+            status = "failed"
             try:
-                return command(token=token, **kwargs)
+                motion.begin_motion()
+                result = command(token=token, **kwargs)
+                status = result["status"]
+                progress = motion.progress()
+                total_ms = (monotonic() - started) * 1000
+                stream_ms = progress.get("stream_ms", 0)
+                settle_ms = progress.get("settle_ms", 0)
+                return {
+                    **result,
+                    "motion_id": progress["motion_id"],
+                    "plateau": progress.get("plateau", False),
+                    "timing_ms": {
+                        "prepare": max(0, total_ms - stream_ms - settle_ms),
+                        "stream": stream_ms,
+                        "settle": settle_ms,
+                        "total": total_ms,
+                    },
+                }
             finally:
+                motion.end_motion(status)
                 with self._command_lock:
                     self._active_token = None
                     if self._cancelled_token == token:
@@ -117,6 +132,9 @@ class Arx5StatusFacade(MainThreadServeMixin, RpcFacade):
     def _dispatch_main_thread(
         self, method: str, args: tuple, kwargs: dict, *, session_id: str | None = None
     ) -> Any:
+        # Only read published data here. The SDK owner may be streaming.
+        if method == "env.get_motion_progress" and self._motion is not None:
+            return self._motion.progress()
         # Signal only the matching command. The SDK hold runs on the motion thread.
         if method == "env.cancel":
             token = kwargs["token"]
@@ -186,13 +204,16 @@ def main(argv: list[str] | None = None) -> None:
         help="Maximum TCP rotation per command in degrees.",
     )
     parser.add_argument(
-        "--station-config",
-        type=Path,
-        help="Serve station observations on the right arm endpoint.",
+        "--path-speed-m-s",
+        type=float,
+        help="Cartesian path speed limit in m/s. The joint speed limit is unchanged.",
+    )
+    parser.add_argument(
+        "--early-recheck",
+        action="store_true",
+        help="Report stationary Cartesian near misses early for client verification.",
     )
     args = parser.parse_args(argv)
-    if args.station_config and args.arm != "right":
-        parser.error("--station-config belongs on the right arm service")
     if args.enable_joint_home and not args.enable_motion:
         parser.error("--enable-joint-home requires --enable-motion")
     if not 0 <= args.port <= 65535:
@@ -201,12 +222,14 @@ def main(argv: list[str] | None = None) -> None:
     if args.enable_motion:
         from robots.arx5.motion import (
             DEFAULT_MAX_ROTATION_RAD,
+            DEFAULT_PATH_SPEED_M_S,
             MAX_ROTATION_RAD,
             Arx5Motion,
             make_kinematics,
+            validate_path_speed,
         )
 
-        min_step = 0.002 if args.min_step_m is None else args.min_step_m
+        min_step = BASELINE.min_step_m if args.min_step_m is None else args.min_step_m
         from math import degrees, isfinite, radians
 
         if not isfinite(min_step) or min_step < 0:
@@ -221,49 +244,44 @@ def main(argv: list[str] | None = None) -> None:
             parser.error(
                 f"--max-rotation-deg must be in (0, {degrees(MAX_ROTATION_RAD):g}]"
             )
+        path_speed = (
+            DEFAULT_PATH_SPEED_M_S
+            if args.path_speed_m_s is None
+            else args.path_speed_m_s
+        )
+        try:
+            validate_path_speed(path_speed)
+        except ValueError as exc:
+            parser.error(str(exc))
         kinematics = make_kinematics(args.arm_type)
-    elif args.min_step_m is not None or args.max_rotation_deg is not None:
+    elif (
+        args.min_step_m is not None
+        or args.max_rotation_deg is not None
+        or args.path_speed_m_s is not None
+        or args.early_recheck
+    ):
         parser.error("Motion bounds require --enable-motion")
 
-    with ExitStack() as resources:
-        if args.station_config:
-            from robots.arx5.cameras import capture_observation, open_cameras
-            from robots.arx5.env_client import Arx5EnvClient
-            from robots.arx5.observation import ArxConfig
-
-            station = ArxConfig.load(args.station_config)
-            cameras = resources.enter_context(open_cameras(station))
-            left = resources.enter_context(
-                closing(Arx5EnvClient("left", station.arms["left"]))
-            )
-        arm = resources.enter_context(
-            open_arm(
-                can_port=args.can_port, arm_type=args.arm_type, lock_dir=args.lock_dir
-            )
-        )
+    with open_arm(
+        can_port=args.can_port, arm_type=args.arm_type, lock_dir=args.lock_dir
+    ) as arm:
         motion = (
             Arx5Motion(
                 arm,
                 kinematics,
+                early_recheck=args.early_recheck,
+                path_speed_m_s=path_speed,
                 min_step_m=min_step,
                 max_rotation_rad=max_rotation,
             )
             if args.enable_motion
             else None
         )
-        observation = None
-        if args.station_config:
-
-            def station_poses() -> dict:
-                return {"left": left.observe(), "right": facade.observe()}
-
-            observation = partial(capture_observation, cameras, station_poses)
         facade = Arx5StatusFacade(
             arm,
             args.arm,
             motion=motion,
             allow_joint_home=args.enable_joint_home,
-            get_observation=observation,
         )
         facade.serve(transport="http", host="127.0.0.1", port=args.port)
 

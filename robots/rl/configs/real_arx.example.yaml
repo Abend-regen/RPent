@@ -1,13 +1,13 @@
 # Real ARX5 X5 2023 configuration for RPent RL-v2.
 # --arm left or right selects real_arx. --arm dual selects real_dual_arx.
-# Both modes use the same station and require both arm services.
+# Both modes require both arm services and the dedicated camera service.
 
 # Copy this file outside the checkout. Use --config to select a trial.
 arm: right
 task: "Pick up the red cube and place it onto the white plate."
 
 # Hardware and RPC connections
-# The path is relative to this file. station.yaml holds the arm endpoints,
+# The path is relative to this file. station.yaml holds arm and camera endpoints,
 # base transforms, home joints, camera calibration and J6-to-TCP offset.
 station: "station.yaml"
 can_ports:
