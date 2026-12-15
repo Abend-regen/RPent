@@ -40,9 +40,14 @@ perception:
   rim_min_arc_deg: 115
   rim_min_inlier_ratio: 0.75
 
-# For hover matching, return retry radius, placement XY and tilt tolerances,
-# and automatic placement adjustment, the defaults are also the upper bounds.
 motion:
+  # Optional measured open-finger geometry in the grasp frame, in metres.
+  # Set half_width_m (X), half_depth_m (Y), extension_m (+Z) and table_clearance_m.
+  open_fingers: null
+  tcp_recheck_m: 0.008
+  # Set [] for orientation-sensitive loads. Only used after a transport IK rejection.
+  transport_tilts_deg: [5, 8, 10, 12]
+  transport_joint_margin_deg: 3
   hover_clearances_m: [0.07, 0.06, 0.05]
   hover_match_m: 0.008
   return_radius_m: 0.040
@@ -50,10 +55,6 @@ motion:
   return_min_progress_m: 0.020
   placement_xy_tolerance_m: 0.015
   placement_tilt_deg: 8
-  release_clearance_m: 0.004
-  max_placement_adjustment_m: 0.030
-  support_radius_m: 0.020
-  support_agreement_m: 0.004
 
 # Set model_name to the ID returned by /v1/models. Use --capture-only
 # for an RGB-D observation without calling the model or SAM3.

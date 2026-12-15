@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Physical ARX5 Harness contracts against two loopback RPC services."""
+"""Physical ARX5 Harness contracts against three loopback RPC services."""
 
 import json
 import sys
@@ -30,6 +30,7 @@ from scipy.spatial.transform import Rotation
 from robots.arx5.camera_server import CameraFacade
 from robots.arx5.env_server import Arx5StatusFacade
 from robots.arx5.motion import Arx5Motion
+from robots.arx5.observation import pose_matrix
 from robots.rl.envs.real_arx_config import ArxEvaluation
 from robots.rl.envs.real_arx_rpc import ArxStation
 from robots.rl.toolkit import RLToolkit
@@ -44,6 +45,13 @@ def _serve(stack, handler):
     Thread(target=server.serve_forever, args=(0.02,), daemon=True).start()
     stack.callback(server.shutdown)
     return f"http://127.0.0.1:{server.server_port}"
+
+
+def _command_pose(env, side, params):
+    wrist = pose_matrix(
+        {"tcp_xyz_m": params["xyz"], "tcp_quaternion_xyzw": params["quaternion_xyzw"]}
+    )
+    return env.tcp_pose(side, wrist)
 
 
 def _toolkit(env, **kwargs):
@@ -387,7 +395,11 @@ def test_standalone_trial_and_effective_settings(station, tmp_path, inference_ca
         {"inference": {"sam3_endpoint": "http://example.org"}},
         {"perception": {"warmup_min_ratio": 0.9}},
         {"motion": {"hover_clearances_m": [0.05, 0.08]}},
-        {"motion": {"max_placement_adjustment_m": 30}},
+        {"motion": {"transport_tilts_deg": [8, 5]}},
+        {"motion": {"transport_tilts_deg": [5, 13]}},
+        {"motion": {"tcp_recheck_m": 0.0081}},
+        {"motion": {"open_fingers": {"extension_m": 0.04}}},
+        {"motion": {"placement_xy_tolerance_m": 15}},
     ],
 )
 def test_invalid_profile_rejected_before_capture(station, tmp_path, override):
@@ -623,8 +635,187 @@ def test_stationary_contact_is_partial(station, monkeypatch):
             env.clients["right"].rpc, "call", lambda *a, **kw: next(replies)
         )
         result = tk._primitives.set_gripper(0)
-        assert result.data["reason"] == "blocked"
+        assert result.data["reason"] == "opening_differs"
         assert env.allow_motion and not tk.solved()
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "repeat",
+        "slip",
+        "stale",
+        "token",
+        "moving",
+        "unverified",
+        "open",
+        "miss",
+        "short_descent",
+    ],
+)
+def test_contact_and_partial_batch_recovery(station, monkeypatch, case):
+    config, _, _, poses = station
+    reading = poses["right"]
+    if case in {"open", "short_descent"}:
+        reading["motion_limits"] = {
+            "per_command_recheck": True,
+            "partial_recheck": True,
+            "hold_on_stall": True,
+        }
+    reading["state"].update(
+        observed_at_s=0,
+        joint_velocities_rad_s=[0.0] * 6,
+        gripper_position_rad=2.935 if case in {"open", "unverified"} else 5.0,
+    )
+    emitted = []
+    clock = 0
+    rearmed = False
+    repeat = False
+    checks = 0
+
+    def observe():
+        nonlocal clock, checks
+        clock += 1
+        if repeat and len(emitted) == 1:
+            checks += 1
+            if checks == 2:
+                if case == "stale":
+                    clock -= 1
+                if case == "token":
+                    reading["control"] = {"ready": True, "token": "external"}
+                if case == "moving":
+                    reading["state"]["joint_velocities_rad_s"] = [0.2] * 6
+                if case == "slip":
+                    reading["state"]["gripper_position_rad"] = 2.3
+        return dict(reading, state=dict(reading["state"], observed_at_s=clock))
+
+    def rpc(method, **kw):
+        nonlocal rearmed
+        if method == "env.observe":
+            return observe()
+        if method == "env.acknowledge_unsettled":
+            assert not rearmed
+            rearmed = True
+            reading["control"] = {"ready": True, "token": "ack"}
+            return reading["control"]
+        params = kw["kwargs"]
+        if method == "env.preview_interpolated_pose":
+            return {"status": "prepared"}
+        emitted.append(method)
+        if method == "env.move_interpolated_pose":
+            if case == "short_descent":
+                assert params["early_recheck"] == "hold"
+                reading["state"]["tcp_xyz_m"] = (
+                    np.asarray(params["xyz"]) + [0.0005, 0.0011, 0.0122]
+                ).tolist()
+            elif case != "miss" or len(emitted) > 1:
+                return {
+                    "ok": True,
+                    "command_sent": True,
+                    "status": "completed",
+                    "control": reading["control"],
+                    "feedback": observe()["state"],
+                }
+            else:
+                reading["state"]["tcp_xyz_m"] = (
+                    np.asarray(params["xyz"]) + [0.006, 0, 0]
+                ).tolist()
+        else:
+            assert method == "env.set_gripper"
+            if case == "open":
+                assert params["early_recheck"] is True
+            if case == "short_descent" and params["mode"] == "open":
+                reading["state"]["gripper_position_rad"] = 5.0
+                return {
+                    "ok": True,
+                    "status": "completed",
+                    "command_sent": True,
+                    "control": reading["control"],
+                    "feedback": observe()["state"],
+                }
+            reading["state"]["gripper_position_rad"] = {
+                "open": 5.0,
+                "unverified": 2.875,
+            }.get(case, 2.935)
+        reading["control"] = {"ready": False, "token": None}
+        return {
+            "ok": False,
+            "status": "not_reached",
+            "command_sent": True,
+            "control": reading["control"],
+            "feedback": observe()["state"],
+        }
+
+    with _episode(config, "right") as (env, tk):
+        monkeypatch.setattr(env.clients["right"].rpc, "call", rpc)
+        tk.initial_observation()
+        close = {"action": "set_gripper", "opening": 0}
+        lift = {"action": "move_to", "xyz": [32, 0, 15]}
+
+        def batch(*actions):
+            return tk.execute_tool("execute_actions", {"actions": list(actions)}).data
+
+        if case == "miss":
+            out = batch(lift, close)
+            assert out["stop_reason"] == "max_steps" and out["executed_count"] == 1
+            assert not tk._primitives.ended and env.allow_motion
+            assert batch(lift)["results"][0]["status"] == "ok"
+            assert emitted == ["env.move_interpolated_pose"] * 2
+            return
+        if case in {"open", "unverified"}:
+            out = batch(dict(close, opening=int(case == "open")), lift)
+            assert env.allow_motion and not tk._primitives.ended
+            if case == "open":
+                assert out["executed_count"] == 2 and not out["stop_reason"]
+            else:
+                assert (
+                    out["stop_reason"] == "gripper_timeout"
+                    and out["executed_count"] == 1
+                )
+                assert not env.has_contact("right", reading)
+            return
+        first = batch(close)["results"][0]
+        assert first["status"] == "partial" and first["reason"] == "opening_differs"
+        assert (
+            first["opening"] == 0.587 and first["grasp_status"] == "stationary_contact"
+        )
+        if case == "short_descent":
+            rearmed = False
+            release = dict(close, opening=1)
+            out = batch(dict(lift, xyz=[32, 0, -9.1]), release)
+            assert (
+                out["stop_reason"].startswith("blocked") and out["executed_count"] == 1
+            )
+            assert "Do not push farther" in out["results"][0]["reason"]
+            assert "unconfirmed" in out["results"][0]["reason"]
+            assert out["results"][0]["position_error_cm"] > 1.2
+            assert not tk._primitives.ended and env.allow_motion
+            for z in (-9.1, -9.5, -10):
+                retry = batch(dict(lift, xyz=[32, 0, z]), release)
+                assert (
+                    retry["stop_reason"] == "blocked" and retry["executed_count"] == 1
+                )
+                assert "No motion sent" in retry["results"][0]["reason"]
+                assert tk._primitives.env_steps == 2
+            assert emitted == ["env.set_gripper", "env.move_interpolated_pose"]
+            assert env.has_contact("right", reading)
+            assert batch(release)["results"][0]["status"] == "ok"
+            assert emitted[-1] == "env.set_gripper"
+            return
+        repeat = True
+        reading["state"]["gripper_position_rad"] = 2.875
+        out = batch(close, lift)
+        assert env.allow_motion and not tk._primitives.ended
+        if case == "repeat":
+            assert out["results"][0]["reason"] == "opening_differs"
+            assert out["results"][0]["opening"] == 0.575
+            assert out["executed_count"] == 2 and out["stop_reason"] is None
+            assert tk._primitives.env_steps == 2
+            assert emitted == ["env.set_gripper", "env.move_interpolated_pose"]
+            assert env.has_contact("right", reading)
+        else:
+            assert out["stop_reason"] == "contact_changed"
+            assert emitted == ["env.set_gripper"]
 
 
 @pytest.mark.parametrize("arm", ["right", "dual"])
@@ -874,6 +1065,32 @@ def test_preview_before_confirmation(
                     rotations[0] @ env.axes @ np.diag([-1, -1, 1]),
                     atol=1e-10,
                 )
+
+
+@pytest.mark.parametrize("stale", [True, False])
+def test_shorter_lift_is_preview_only(station, monkeypatch, stale):
+    config, calls, _, poses = station
+    poses["right"]["state"]["gripper_position_rad"] = 5.0
+    previews = []
+    with _episode(config, "right") as (env, tk):
+
+        def preview(side, reading, **params):
+            previews.append(params["xyz"][2])
+            return {"status": "ik_rejected" if len(previews) < 3 else "prepared"}
+
+        monkeypatch.setattr(env, "preview_pose", preview)
+        assert tk._primitives.set_gripper(1).data["status"] == "ok"
+        if stale:
+            poses["right"]["control"]["token"] = "changed"
+        result = tk._primitives.move_to(xyz=[0.32, 0, 0.20]).data
+        assert result["error"] == "ik_rejected"
+        if stale:
+            assert previews == pytest.approx([0.2])
+        else:
+            assert "xyz=[32.0, 0.0, 12.5]" in result["reason"]
+            assert previews == pytest.approx([0.2, 0.15, 0.125])
+        assert [call[1] for call in calls] == ["env.set_gripper"]
+        assert tk._primitives.env_steps == 1
 
 
 def test_rejected_preview_stops_before_gripper(station, monkeypatch):
@@ -1158,16 +1375,56 @@ def test_hover_preview_never_dispatches_or_changes_request(
         assert not calls and not confirms and tk._primitives.env_steps == 0
 
 
+def _short_move_rpc(monkeypatch, env, reading, feedback, *, stale=False, unknown=False):
+    """Replay a single short move and its before/after acknowledgement samples."""
+    methods, command = [], {}
+    blocked = {"ready": False, "token": None}
+
+    def rpc(method, **kwargs):
+        methods.append(method)
+        if method == "env.observe":
+            if not command:
+                return reading
+            if "env.acknowledge_unsettled" in methods:
+                return dict(reading, state=feedback(3, command))
+            return dict(
+                reading, state=feedback(1 if stale else 2, command), control=blocked
+            )
+        if method == "env.preview_interpolated_pose":
+            return {"status": "prepared"}
+        if method == "env.acknowledge_unsettled":
+            return reading["control"]
+        assert method == "env.move_interpolated_pose" and not command
+        command.update(kwargs["kwargs"])
+        if unknown:
+            return {"status": "execution_unknown", "ok": False, "command_sent": None}
+        return {
+            "ok": False,
+            "command_sent": True,
+            "status": "not_reached",
+            "hold_sent": command.get("early_recheck") == "hold",
+            "feedback": feedback(1, command),
+            "control": blocked,
+        }
+
+    monkeypatch.setattr(env.clients[reading["arm"]].rpc, "call", rpc)
+    return methods, command
+
+
 @pytest.mark.parametrize(
     "case",
     [
         "ok",
-        "loaded",
+        "unverified_grip",
         "low",
         "descent",
         "position",
         "rotation",
         "tcp",
+        "tcp_over",
+        "short_horizontal",
+        "no_progress",
+        "off_path",
         "moving",
         "stale",
         "drift",
@@ -1178,10 +1435,13 @@ def test_hover_preview_never_dispatches_or_changes_request(
 def test_pose_recheck_verifies_feedback_without_resending(station, monkeypatch, case):
     config, calls, _, poses = station
     original = poses["right"]
-    opening = 2.5 if case == "loaded" else 5.0
+    original["motion_limits"] = {"per_command_recheck": True}
+    if case == "position":
+        original["motion_limits"]["partial_recheck"] = True
+    if case == "no_progress":
+        original["motion_limits"]["hold_on_stall"] = True
+    opening = 2.5 if case == "unverified_grip" else 5.0
     original["state"]["gripper_position_rad"] = opening
-    blocked = {"ready": False, "token": None}
-    sent = []
     target = [
         0.32 if case == "descent" else 0.37,
         0,
@@ -1189,14 +1449,24 @@ def test_pose_recheck_verifies_feedback_without_resending(station, monkeypatch, 
     ]
     with _episode(config, "right") as (env, tk):
         # A 0.029 rad rotation at 120 mm displaces the TCP by about 3.5 mm.
-        def state(t):
-            delta = {"position": 0.006, "tcp": 0.002}.get(case, 0.0)
+        def state(t, _command):
+            if case == "no_progress":
+                return dict(
+                    original["state"], observed_at_s=t, joint_velocities_rad_s=[0.0] * 6
+                )
+            delta = {"position": 0.006, "tcp": 0.002, "tcp_over": 0.0048}.get(case, 0.0)
             if case == "drift" and t == 3:
                 delta = 0.010
             return dict(
                 original["state"],
                 observed_at_s=t,
-                tcp_xyz_m=[target[0] - 0.12, delta, target[2]],
+                tcp_xyz_m=[
+                    target[0]
+                    - 0.12
+                    - (0.022 if case in {"short_horizontal", "off_path"} else 0),
+                    0.016 if case == "off_path" else delta,
+                    target[2],
+                ],
                 tcp_quaternion_xyzw=Rotation.from_euler(
                     "z", 0.06 if case == "rotation" else 0.029
                 )
@@ -1208,45 +1478,46 @@ def test_pose_recheck_verifies_feedback_without_resending(station, monkeypatch, 
                 else opening,
             )
 
-        def rpc(method, **kw):
-            sent.append(method)
-            if method == "env.observe":
-                if len(sent) == 1:
-                    return original
-                if "env.acknowledge_unsettled" in sent:
-                    return dict(original, state=state(3))
-                return dict(
-                    original, state=state(1 if case == "stale" else 2), control=blocked
-                )
-            if method == "env.preview_interpolated_pose":
-                return {"status": "prepared"}
-            if method == "env.move_interpolated_pose":
-                if case == "unknown":
-                    return {
-                        "status": "execution_unknown",
-                        "ok": False,
-                        "command_sent": None,
-                    }
-                return {
-                    "status": "not_reached",
-                    "feedback": state(1),
-                    "control": blocked,
-                    "command_sent": True,
-                    "ok": False,
-                }
-            assert method == "env.acknowledge_unsettled"
-            return original["control"]
-
-        monkeypatch.setattr(env.clients["right"].rpc, "call", rpc)
+        sent, command = _short_move_rpc(
+            monkeypatch,
+            env,
+            original,
+            state,
+            stale=case == "stale",
+            unknown=case == "unknown",
+        )
         out = tk._primitives.move_to(xyz=target).data
+        expected = {"position": "partial", "no_progress": "hold"}.get(
+            case, case != "unverified_grip"
+        )
+        assert command["early_recheck"] == expected
         assert sent.count("env.move_interpolated_pose") == 1
-        assert sent.count("env.acknowledge_unsettled") == int(case in {"ok", "drift"})
-        assert env.allow_motion == (case == "ok")
-        if case == "ok":
+        accepted = case in {"ok", "low", "descent", "tcp"}
+        partial = case in {
+            "position",
+            "rotation",
+            "tcp_over",
+            "short_horizontal",
+            "no_progress",
+        }
+        assert sent.count("env.acknowledge_unsettled") == int(
+            accepted or partial or case == "drift"
+        )
+        assert env.allow_motion == (accepted or partial)
+        if partial:
+            assert out["status"] == "partial"
+            if case in {"short_horizontal", "no_progress"}:
+                assert out["reason"].startswith("blocked")
+            else:
+                assert out["reason"] == "max_steps"
+            assert "position_error_m" in out and not tk._primitives.ended
+        elif accepted:
             assert (
                 out["status"] == "ok" and out["reason"] == "completed_within_tolerance"
             )
-            assert out["position_error_m"] == pytest.approx(0.00348, abs=1e-6)
+            assert out["position_error_m"] == pytest.approx(
+                0.00548 if case == "tcp" else 0.00348, abs=1e-6
+            )
             assert out["rotation_error_rad"] == pytest.approx(0.029)
             assert sent[-1] == "env.observe" and tk._primitives.env_steps == 1
         else:
@@ -1262,7 +1533,7 @@ def test_pose_recheck_verifies_feedback_without_resending(station, monkeypatch, 
     [
         "lift",
         "no_release",
-        "stale_token",
+        "new_token_after_release",
         "other_arm",
         "sideways",
         "rotate",
@@ -1274,19 +1545,16 @@ def test_pose_recheck_verifies_feedback_without_resending(station, monkeypatch, 
         "large_error",
     ],
 )
-def test_recheck_low_lift_only_after_verified_release(station, monkeypatch, case):
+def test_low_pose_recheck_independent_of_release_history(station, monkeypatch, case):
     config, calls, _, poses = station
     side = "right"
     reading = poses[side]
     # Base at +180 mm. J6 and grasp TCP have the same Z in this fixture.
     reading["state"]["tcp_xyz_m"] = [0.1136, 0.1736, -0.1195]
-    blocked = {"ready": False, "token": None}
-    methods = []
-    sent = {}
     goal_z = {"low_goal": -0.09, "below_clearance": -0.079}.get(case, -0.05)
     target = [0.245 if case == "sideways" else 0.234, 0.174, goal_z]
 
-    def feedback(t):
+    def feedback(t, sent):
         drop = (
             0.006 if case == "large_error" or (case == "drift" and t == 3) else 0.0035
         )
@@ -1300,43 +1568,21 @@ def test_recheck_low_lift_only_after_verified_release(station, monkeypatch, case
             gripper_position_rad=3 if case == "grip_changed" and t > 1 else 5,
         )
 
-    def rpc(method, **kwargs):
-        methods.append(method)
-        if method == "env.observe":
-            if "env.move_interpolated_pose" not in methods:
-                return reading
-            if "env.acknowledge_unsettled" in methods:
-                return dict(reading, state=feedback(3))
-            return dict(reading, state=feedback(2), control=blocked)
-        if method == "env.set_gripper":
-            assert kwargs["kwargs"]["mode"] == "open"
-            return {
-                "ok": True,
-                "status": "completed",
-                "command_sent": True,
-                "control": {"ready": True, "token": "released"},
-            }
-        if method == "env.preview_interpolated_pose":
-            return {"status": "prepared"}
-        if method == "env.move_interpolated_pose":
-            sent.update(kwargs["kwargs"])
-            return {
-                "ok": False,
-                "status": "not_reached",
-                "command_sent": True,
-                "control": blocked,
-                "feedback": feedback(1),
-            }
-        assert method == "env.acknowledge_unsettled"
-        return reading["control"]
-
     with _episode(config, "dual") as (env, tk):
-        for client in env.clients.values():
-            monkeypatch.setattr(client.rpc, "call", rpc)
         if case != "no_release":
             release_side = "left" if case == "other_arm" else side
-            env.command(release_side, poses[release_side], "set_gripper", mode="open")
-        reading["control"]["token"] = "changed" if case == "stale_token" else "released"
+            result = env.command(
+                release_side, poses[release_side], "set_gripper", mode="open"
+            )
+            side_sent, method, params = calls.pop()
+            assert result["ok"] and (side_sent, method) == (
+                release_side,
+                "env.set_gripper",
+            )
+            assert params["mode"] == "open"
+        methods, _ = _short_move_rpc(monkeypatch, env, reading, feedback)
+        if case == "new_token_after_release":
+            reading["control"]["token"] = "changed"
         reading["state"]["gripper_position_rad"] = 5
         # In dual mode the shared origin is 300 mm to the left of the right mount.
         target[1] -= 0.30
@@ -1346,11 +1592,15 @@ def test_recheck_low_lift_only_after_verified_release(station, monkeypatch, case
             orientation_rpy=[0, 0, 0] if case == "rotate" else None,
         ).data
         assert methods.count("env.move_interpolated_pose") == 1
+        accepted = case not in {"drift", "moving", "grip_changed"}
         assert methods.count("env.acknowledge_unsettled") == int(
-            case in {"lift", "drift"}
+            accepted or case == "drift"
         )
-        assert env.allow_motion == (case == "lift")
-        if case == "lift":
+        assert env.allow_motion == accepted
+        if case == "large_error":
+            assert out["status"] == "partial" and out["reason"] == "max_steps"
+            assert not tk._primitives.ended
+        elif accepted:
             assert (
                 out["status"] == "ok" and out["reason"] == "completed_within_tolerance"
             )
@@ -1360,42 +1610,76 @@ def test_recheck_low_lift_only_after_verified_release(station, monkeypatch, case
             assert out["error"] == (
                 "execution_unknown" if case == "drift" else "not_reached"
             )
-            if case in {
-                "no_release",
-                "other_arm",
-                "stale_token",
-                "sideways",
-                "rotate",
-                "low_goal",
-                "below_clearance",
-                "large_error",
-            }:
-                assert methods[-1] == "env.move_interpolated_pose"
     assert not calls
 
 
 @pytest.mark.parametrize(
-    "case",
-    [
-        "deep",
-        "adequate",
-        "release",
-        "other_arm",
-        "missing",
-        "sparse",
-        "edge",
-        "uneven",
-        "slip",
-        "stale",
-        "excessive",
-        "diagonal",
-        "tilt",
-        "cancel",
-        "ik",
-    ],
+    "case", ["left", "right", "tilt", "loaded", "high", "repeat", "disabled"]
 )
-def test_placement_depth_before_motion(station, monkeypatch, case):
-    from robots.arx5.observation import pose_matrix
+def test_open_finger_clearance_uses_tool_frame_before_ik(station, monkeypatch, case):
+    config, calls, _, poses = station
+    settings = yaml.safe_load(config.read_text())
+    if case != "disabled":
+        settings["motion"]["open_fingers"] = {
+            "half_width_m": 0.055,
+            "half_depth_m": 0.022,
+            "extension_m": 0.040,
+            "table_clearance_m": 0.008,
+        }
+    config.write_text(yaml.safe_dump(settings))
+    side = "right" if case == "right" else "left"
+    with _episode(config, "dual") as (env, tk):
+        xy = [0.1755, -0.1144 if side == "right" else 0.1144]
+        pitch = 0.12 if case == "tilt" else 0
+        rpy = [np.pi, pitch, 0]
+        tool = Rotation.from_euler("xyz", rpy).as_matrix()
+        start = env.wrist_pose(
+            side, np.array([*xy, 0.047 if case == "repeat" else 0.161]), tool
+        )
+        poses[side]["state"].update(
+            tcp_xyz_m=start["xyz"],
+            tcp_quaternion_xyzw=start["quaternion_xyzw"],
+            gripper_position_rad=2.5 if case == "loaded" else 5,
+        )
+        previews = []
+
+        def preview(side, reading, **params):
+            previews.append(params)
+            return {"status": "prepared"}
+
+        monkeypatch.setattr(env, "preview_pose", preview)
+        monkeypatch.setattr(
+            env, "capture_with_poses", lambda: pytest.fail("extra capture")
+        )
+        z = 0.080 if case == "high" else 0.0311
+        out = tk._primitives.move_to(
+            [*xy, z - 0.18], arm=side, orientation_rpy=rpy if case == "left" else None
+        ).data
+        assert not tk._primitives.ended
+        if case == "repeat":
+            assert (
+                out["error"] == "fingertip_table_limit" and not previews and not calls
+            )
+            return
+        assert out["status"] == "ok" and len(previews) == len(calls) == 1
+        sent = calls[0][2]
+        assert sent["xyz"] == previews[0]["xyz"]
+        tcp, rotation = _command_pose(env, side, sent)
+        adjusted = case in {"left", "right", "tilt"}
+        floor = 0.008 + 0.055 * np.sin(pitch) + 0.040 * np.cos(pitch)
+        np.testing.assert_allclose(tcp, [*xy, floor if adjusted else z], atol=1e-8)
+        np.testing.assert_allclose(rotation, tool, atol=1e-8)
+        assert ("fingertip_table_limit" in out.get("reason", "")) == adjusted
+        if adjusted:
+            assert "requested_z=-14.89 cm" in out["reason"]
+            assert f"target_z={(floor - 0.18) * 100:.2f} cm" in out["reason"]
+            assert "Do not descend further" in out["reason"]
+
+
+@pytest.mark.parametrize(
+    "case", ["table", "stack", "missing", "below_table", "cancel", "ik"]
+)
+def test_placement_uses_requested_tcp_without_depth_retry(station, monkeypatch, case):
     from robots.rl.perception import CameraCapture
 
     config, calls, _, poses = station
@@ -1448,60 +1732,33 @@ def test_placement_depth_before_motion(station, monkeypatch, case):
 
         monkeypatch.setattr(env.clients[side].rpc, "call", rpc)
         poses[side]["state"] = state(0.20, 0.05, 5)
-        assert primitives.set_gripper(0, arm=side).data["reason"] == "blocked"
-        if case == "release":
-            primitives.set_gripper(1, arm=side)
-        poses[side]["state"] = state(
-            0.25 if case == "diagonal" else 0.30,
-            0.13,
-            3.2 if case == "slip" else 5 if case == "release" else 2.8,
-        )
+        assert primitives.set_gripper(0, arm=side).data["reason"] == "opening_differs"
+        poses[side]["state"] = state(0.30, 0.13, 2.8)
         primitives.record_observation()
-
         x, y = np.mgrid[-0.012:0.013:0.002, -0.012:0.013:0.002]
         source = np.stack([x + 0.2, y - 0.15, np.full_like(x, 0.001)], axis=-1)
-        dest = source + [0.10, 0, 0.005]
-        if case == "sparse":
-            dest[2:] = np.nan
-        if case == "edge":
-            dest[x < 0] = np.nan
-        if case == "uneven":
-            dest[x > 0, 2] += 0.012
-        if case == "stale":
-            primitives.env_steps += 1
-        # The payload can obscure part of the view from above.
-        world = np.vstack([source, dest, dest[:3] + [0, 0, 0.12]])
+        dest = source + [0.10, 0, 0.061 if case == "stack" else 0.005]
+        world = None if case == "missing" else np.vstack([source, dest])
         primitives.latest_snapshot.cameras["overview"] = CameraCapture(
-            None, None, world if case != "missing" else None
+            None, None, world
+        )
+        monkeypatch.setattr(
+            env, "capture_with_poses", lambda **kw: pytest.fail("extra capture")
         )
         confirmations.clear()
-        if case == "other_arm":
-            out = primitives.move_to([0.3, 0.15, -0.14], arm="left").data
-            assert out["status"] == "ok" and len(calls) == 1 and "reason" not in out
-            return
-        z = {"adequate": -0.12, "excessive": -0.16}.get(case, -0.14)
+        z = {"stack": -0.095, "below_table": -0.19}.get(case, -0.14)
         target = [0.30, -0.15, z]
-        out = primitives.move_to(
-            target, arm=side, orientation_rpy=[2.4, 0, 0] if case == "tilt" else None
-        ).data
+        out = primitives.move_to(target, arm=side).data
         assert target == [0.30, -0.15, z]
-        if case not in {"deep", "adequate", "release", "cancel", "ik"}:
-            assert out["error"] == "placement_depth_unverified"
-            assert not previews and not confirmations and not sent
+        assert primitives.env_steps == 1 + len(sent)
+        if case == "below_table":
+            assert out["error"] == "invalid_or_below_table"
+            assert not previews and not sent and not confirmations
             return
         assert len(previews) == 1
         preview = previews[0]
-        tcp, tool = env.tcp_pose(
-            side,
-            pose_matrix(
-                {
-                    "tcp_xyz_m": preview["xyz"],
-                    "tcp_quaternion_xyzw": preview["quaternion_xyzw"],
-                }
-            ),
-        )
-        expected = z if case in {"adequate", "release"} else -0.121
-        np.testing.assert_allclose(tcp, [0.3, -0.15, 0.18 + expected], atol=1e-8)
+        tcp, tool = _command_pose(env, side, preview)
+        np.testing.assert_allclose(tcp, [0.3, -0.15, 0.18 + z], atol=1e-8)
         np.testing.assert_allclose(tool, down, atol=1e-8)
         if case == "ik":
             assert out["error"] == "ik_rejected" and not sent and not confirmations
@@ -1511,11 +1768,7 @@ def test_placement_depth_before_motion(station, monkeypatch, case):
             assert out["error"] == "operator_cancelled" and not sent
             return
         assert out["status"] == "ok" and sent == previews
-        if case == "deep":
-            assert out["reason"] == "placement_z_adjusted from -14.00 to -12.10 cm"
-            assert out["reason"] in confirmations[0]
-        else:
-            assert "reason" not in out
+        assert "reason" not in out
 
 
 @pytest.mark.parametrize(
@@ -1538,7 +1791,7 @@ def test_placement_depth_before_motion(station, monkeypatch, case):
         "rotate",
     ],
 )
-def test_loaded_travel_recheck(station, monkeypatch, case):
+def test_pose_recheck_with_verified_contact(station, monkeypatch, case):
     config, calls, _, poses = station
     reading = poses["right"]
     blocked = {"ready": False, "token": None}
@@ -1633,13 +1886,16 @@ def test_loaded_travel_recheck(station, monkeypatch, case):
             xyz=[goal_x - 0.12, 0.349, goal_z],
             quaternion_xyzw=[np.sin(turn / 2), 0, 0, np.cos(turn / 2)],
         )
-        accepted = case in {"lift", "carry", "at_limit", "correction"}
-        assert out["status"] == (
-            "completed_within_tolerance"
-            if accepted
-            else "execution_unknown"
-            if case == "slip_after"
-            else "not_reached"
+        accepted = case not in {
+            "stale_contact",
+            "slip_before",
+            "slip_during",
+            "slip_after",
+            "moving",
+        }
+        expected = {"error": "stationary_partial", "slip_after": "execution_unknown"}
+        assert out["status"] == expected.get(
+            case, "completed_within_tolerance" if accepted else "not_reached"
         )
         assert methods.count("env.move_interpolated_pose") == 1
         assert methods.count("env.acknowledge_unsettled") == int(
@@ -1656,6 +1912,9 @@ def test_loaded_travel_recheck(station, monkeypatch, case):
         "flipped",
         "explicit",
         "high",
+        "below",
+        "via",
+        "via_rejected",
         "stale",
         "token",
         "loaded",
@@ -1696,8 +1955,12 @@ def test_retried_hover_uses_verified_orientation(station, monkeypatch, case):
             if name != "preview_interpolated_pose":
                 return original(name, **params)
             previews.append(params)
-            if len(previews) < success_index or (
-                case == "lost_ik" and len(previews) > success_index
+            if (
+                len(previews) < success_index
+                or (case == "lost_ik" and len(previews) > success_index)
+                or (case == "high" and len(previews) == success_index + 1)
+                or (case.startswith("via") and len(previews) in {4, 5})
+                or (case == "via_rejected" and len(previews) == 7)
             ):
                 return {"status": "ik_rejected", "failed_segment": 4}
             return {"status": "prepared"}
@@ -1716,10 +1979,69 @@ def test_retried_hover_uses_verified_orientation(station, monkeypatch, case):
         assert rejected["error"] == "ik_rejected"
         assert "orientation_rpy=" in rejected["reason"]
         assert len(previews) == success_index and not confirms and not calls
-        if case == "high":
-            blocked = move([0, y, 5.53])
+        if case.startswith("via"):
+            # Reproduce a rejected explicit waypoint, then an XYZ-only detour
+            # and a return to the original XY at a higher requested Z.
+            via = [0, y - 11.5, 5]
+            assert move(via, orientation_rpy=requested)["error"] == "ik_rejected"
+
+            def command(name, reading, **params):
+                assert name == "move_interpolated_pose"
+                calls.append((name, reading["control"]["token"], params))
+                poses["right"]["control"] = {
+                    "ready": True,
+                    "token": f"after-{len(calls)}",
+                }
+                poses["right"]["state"].update(
+                    tcp_xyz_m=params["xyz"],
+                    tcp_quaternion_xyzw=params["quaternion_xyzw"],
+                )
+                return {
+                    "command_sent": True,
+                    "status": "completed",
+                    "ok": True,
+                    "control": poses["right"]["control"],
+                }
+
+            monkeypatch.setattr(client, "command", command)
+            assert move(via)["status"] == "ok"
+            assert calls[0][1] == "right"
+            out = move([0, y, 5])
+            assert previews[6]["token"] == "after-1"
+            np.testing.assert_allclose(
+                previews[6]["quaternion_xyzw"], previews[2]["quaternion_xyzw"]
+            )
+            if case == "via_rejected":
+                assert (
+                    out["error"] == "ik_rejected"
+                    and "IK preview passed" in out["reason"]
+                )
+                assert len(calls) == 1 and len(previews) == 8
+                assert previews[7]["token"] == "after-1"
+                return
+            assert (
+                out["status"] == "ok" and "hover_orientation_restored" in out["reason"]
+            )
+            assert len(calls) == 2 and calls[1][1] == "after-1"
+            sent = calls[1][2]
+            wrist = Rotation.from_quat(sent["quaternion_xyzw"])
+            np.testing.assert_allclose(
+                np.asarray(sent["xyz"]) + wrist.apply(env.offset),
+                [0, 0.3, 0.05],
+                atol=1e-8,
+            )
+            return
+        if case == "below":
+            blocked = move([0, y, -10])
             assert blocked["error"] == "approach_orientation_missing"
             assert not calls and not confirms and len(previews) == success_index
+        if case == "high":
+            blocked = move([0, y, 5.53])
+            assert (
+                blocked["error"] == "ik_rejected"
+                and "IK preview passed" in blocked["reason"]
+            )
+            assert not calls and not confirms and len(previews) == success_index + 2
         if case == "stale":
             tk._primitives.record_observation()
         if case == "loaded":
@@ -1763,7 +2085,7 @@ def test_retried_hover_uses_verified_orientation(station, monkeypatch, case):
         if case != "other_arm":
             assert previews[-1] == cmd
         wrist = Rotation.from_quat(cmd["quaternion_xyzw"]).as_matrix()
-        restored = case in {"retry", "flipped", "high", "dual"}
+        restored = case in {"retry", "flipped", "high", "below", "dual"}
         if restored:
             np.testing.assert_allclose(
                 wrist,
@@ -1793,61 +2115,53 @@ def test_retried_hover_uses_verified_orientation(station, monkeypatch, case):
 @pytest.mark.parametrize(
     "dx,dz,accepted",
     [
-        (0.0034, 0.0046, True),
-        (0, 0.008, True),
-        (0, 0.0081, False),
+        (0.0034, 0.0046, False),
+        (0, 0.004, True),
+        (0, 0.005, True),
+        (0, 0.0051, False),
+        (0, 0.008, False),
+        (0, 0.013, False),
+        (0.018, 0, False),
         (0.0051, 0.001, False),
     ],
 )
-def test_open_travel_allows_more_vertical_error(station, monkeypatch, dx, dz, accepted):
+@pytest.mark.parametrize("goal_z", [-0.081, -0.079, -0.0484])
+def test_pose_recheck_uses_same_3d_limit_at_all_heights(
+    station, monkeypatch, dx, dz, accepted, goal_z
+):
     config, calls, _, poses = station
     reading = poses["right"]
     reading["state"]["gripper_position_rad"] = 5
-    blocked = {"ready": False, "token": None}
-    methods = []
 
-    def state(t):
+    def state(t, _command):
         return dict(
             reading["state"],
             observed_at_s=t,
             joint_velocities_rad_s=[0] * 6,
-            tcp_xyz_m=[0.12 - dx, 0.27, -0.0484 - dz],
-        )
-
-    def rpc(method, **kwargs):
-        methods.append(method)
-        if method == "env.move_interpolated_pose":
-            return {
-                "status": "not_reached",
-                "ok": False,
-                "command_sent": True,
-                "feedback": state(1),
-                "control": blocked,
-            }
-        if method == "env.acknowledge_unsettled":
-            return reading["control"]
-        assert method == "env.observe"
-        verified = "env.acknowledge_unsettled" in methods
-        return dict(
-            reading,
-            state=state(3 if verified else 2),
-            control=reading["control"] if verified else blocked,
+            tcp_xyz_m=[0.12 - dx, 0.27, goal_z - dz],
         )
 
     with closing(ArxStation(config, "right", "task", allow_motion=True)) as env:
-        monkeypatch.setattr(env.clients["right"].rpc, "call", rpc)
+        methods, _ = _short_move_rpc(monkeypatch, env, reading, state)
         out = env.command(
             "right",
             reading,
             "move_interpolated_pose",
-            xyz=[0.12, 0.27, -0.0484],
+            xyz=[0.12, 0.27, goal_z],
             quaternion_xyzw=[0, 0, 0, 1],
         )
+        recoverable = dz != 0.013 and dx != 0.018
         assert out["status"] == (
-            "completed_within_tolerance" if accepted else "not_reached"
+            "completed_within_tolerance"
+            if accepted
+            else "stationary_partial"
+            if recoverable
+            else "not_reached"
         )
+        assert out["ok"] == accepted
+        assert env.allow_motion == recoverable
         assert methods.count("env.move_interpolated_pose") == 1
-        assert methods.count("env.acknowledge_unsettled") == int(accepted)
+        assert methods.count("env.acknowledge_unsettled") == int(recoverable)
     assert not calls
 
 
@@ -1998,12 +2312,13 @@ def test_transport_resolves_equivalent_target_once(station, monkeypatch, case):
             ),
         ) as tk:
             prim = tk._primitives
-            assert prim.set_gripper(0).data["reason"] == "blocked"
+            assert prim.set_gripper(0).data["reason"] == "opening_differs"
             reading["state"]["gripper_position_rad"] = 2.855
             prompts.clear()
             target = None if case == "pure_turn" else [0.21, 0.17, 0]
             out = prim.move_to(xyz=target, orientation_rpy=[3.1416, 0, 0]).data
-            assert len(previews) == 1
+            tilts = env.motion.transport_tilts_deg if case == "rejected" else []
+            assert len(previews) == 1 + len(tilts)
             cmd = previews[0]
             wrist = Rotation.from_quat(cmd["quaternion_xyzw"])
             turn = (
@@ -2017,6 +2332,14 @@ def test_transport_resolves_equivalent_target_once(station, monkeypatch, case):
                     cmd["xyz"] + wrist.apply(env.offset), target, atol=1e-8
                 )
             if case == "rejected":
+                # Every tilt keeps the same jaw branch and the requested TCP.
+                for attempt, angle in zip(previews[1:], tilts, strict=True):
+                    tilted = Rotation.from_quat(attempt["quaternion_xyzw"])
+                    delta = (wrist.inv() * tilted).magnitude()
+                    assert np.rad2deg(delta) == pytest.approx(angle, abs=0.001)
+                    np.testing.assert_allclose(
+                        attempt["xyz"] + tilted.apply(env.offset), target, atol=1e-8
+                    )
                 assert out["error"] == "ik_rejected" and not calls and not prompts
             elif case == "declined":
                 assert out["error"] == "operator_cancelled" and not calls
@@ -2133,47 +2456,6 @@ def test_return_uses_this_arms_initial_pose_in_one_move(station, monkeypatch, ca
                 assert "reason" not in out
 
 
-@pytest.mark.parametrize(
-    "case",
-    [
-        "aligned",
-        "disagreement",
-        "missing",
-        "sparse",
-        "one_side",
-        "two_heights",
-        "no_prior",
-    ],
-)
-def test_partial_support_requires_independent_depth(station, case):
-    from robots.rl.envs.real_arx import RealArxRLPrimitives
-    from robots.rl.perception import CameraCapture
-
-    x, y = np.mgrid[-0.012:0.013:0.002, -0.012:0.013:0.002]
-    prior = np.stack([x, y, np.full_like(x, 0.00615)], axis=-1)
-    current = prior.copy()
-    current[..., 2] = 0.00594
-    current[y < -0.0047] = np.nan
-    if case == "disagreement":
-        prior[..., 2] = 0.018
-    if case == "missing":
-        current[:] = np.nan
-    if case == "sparse":
-        current[2:] = np.nan
-    if case == "one_side":
-        current[y < 0] = np.nan
-    if case == "two_heights":
-        current[x > 0, 2] += 0.015
-    reference = None if case == "no_prior" else CameraCapture(None, None, prior)
-    with closing(ArxStation(station[0], "right", "test")) as env:
-        prim = RealArxRLPrimitives(env=env, check_cancelled=lambda: None)
-        estimate = prim._support_height(current, np.zeros(2), reference)
-    if case == "aligned":
-        assert estimate == pytest.approx(0.00594)
-    else:
-        assert estimate is None
-
-
 @pytest.mark.parametrize("arm", ["right", "dual"])
 def test_cropped_circular_rim_center_and_depth(station, arm):
     config, calls, views, _ = station
@@ -2212,19 +2494,6 @@ def test_cropped_circular_rim_center_and_depth(station, arm):
         filtered = tk.execute_tool("back_project", {**bp[1], "z_range_cm": [-18, -15]})
         assert "center_method" not in filtered.data
         assert filtered.data["world_xyz"][0] < 7
-        prim = tk._primitives
-        initial = prim.latest_snapshot.cameras[prim.cameras[0]]
-        current = initial.materialize_world().copy()
-        xy = np.array([0.082, 0])
-        assert prim._support_height(current, xy, initial) is None
-        assert prim._rim_support_height(current, xy, initial) == pytest.approx(
-            0.006, abs=1e-6
-        )
-        assert prim._rim_support_height(current, xy - [0.02, 0], initial) is None
-        current[..., 2] += 0.009
-        assert prim._rim_support_height(current, xy, initial) is None
-        current[:] = np.nan
-        assert prim._rim_support_height(current, xy, initial) is None
     assert not calls
 
 
@@ -2251,3 +2520,143 @@ def test_unreliable_rim_keeps_visible_median(station, case):
         np.testing.assert_allclose(center, np.median(points, axis=0))
         assert "center_method" not in metadata
     assert not calls
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "lift",
+        "explicit",
+        "left",
+        "override",
+        "failed",
+        "missing_margin",
+        "unloaded",
+        "slip",
+        "token",
+        "down",
+        "near_surface",
+        "disabled",
+        "other_error",
+        "cancel",
+    ],
+)
+def test_transport_tilt_after_ik_rejection(station, monkeypatch, case):
+    config, _, _, poses = station
+    side = "left" if case == "left" else "right"
+    previews, sent = [], []
+    with _episode(config, "dual") as (env, tk):
+        robot = tk._primitives
+        pose = poses[side]
+        down = np.diag([1.0, -1.0, -1.0])
+        xyz = np.array([0.16, 0.16 if side == "left" else -0.16, -0.13])
+        target = xyz + [0, 0, 0.18]
+        state = pose["state"]
+
+        def set_pose(point, tool):
+            params = env.wrist_pose(side, env.coordinates.world_position(point), tool)
+            state.update(
+                tcp_xyz_m=params["xyz"], tcp_quaternion_xyzw=params["quaternion_xyzw"]
+            )
+
+        def rpc(method, **kwargs):
+            params = kwargs.get("kwargs", {})
+            if method == "env.observe":
+                return pose
+            if method == "env.preview_interpolated_pose":
+                assert params["token"] == pose["control"]["token"]
+                previews.append(params)
+                if case == "other_error":
+                    return {"status": "joint_limit"}
+                if len(previews) == 1 or case == "failed":
+                    return {"status": "ik_rejected"}
+                if case == "missing_margin":
+                    return {"status": "prepared"}
+                return {
+                    "status": "prepared",
+                    "goal_joint_margin_deg": 1 if len(previews) == 2 else 5,
+                }
+            status = "completed"
+            if method == "env.set_gripper":
+                if params["mode"] == "close":
+                    status = "stationary_contact"
+                    state["gripper_position_rad"] = 2.8
+                else:
+                    state["gripper_position_rad"] = 5.0
+            else:
+                assert method == "env.move_interpolated_pose"
+                sent.append(params)
+                state.update(
+                    tcp_xyz_m=params["xyz"],
+                    tcp_quaternion_xyzw=params["quaternion_xyzw"],
+                )
+            return {
+                "ok": True,
+                "status": status,
+                "command_sent": True,
+                "feedback": state.copy(),
+                "control": pose["control"],
+            }
+
+        monkeypatch.setattr(env.clients[side].rpc, "call", rpc)
+        set_pose(xyz, down)
+        state["gripper_position_rad"] = 5.0
+        if case != "unloaded":
+            robot.set_gripper(0, arm=side)
+        if case == "slip":
+            state["gripper_position_rad"] += 0.3
+        if case == "token":
+            pose["control"] = {"ready": True, "token": "changed"}
+        if case == "down":
+            set_pose(target + [0, 0, 0.04], down)
+        if case == "near_surface":
+            target[0] += 0.06
+        if case == "disabled":
+            env.motion.transport_tilts_deg = []
+        if case == "cancel":
+            robot._confirm_move_fn = lambda prompt: False
+        explicit = [np.pi, 0.0, 0.0] if case == "explicit" else None
+        out = robot.move_to(xyz=target, arm=side, orientation_rpy=explicit).data
+        if case not in {"lift", "left", "override", "explicit"}:
+            assert out["status"] == "error" and not sent
+            expected = {"failed": 5, "missing_margin": 5, "cancel": 3}
+            assert len(previews) == expected.get(case, 1)
+            return
+        assert len(previews) == 3
+        if case == "explicit":
+            assert (
+                out["error"] == "ik_rejected"
+                and "Transport IK preview passed" in out["reason"]
+            )
+            assert not sent
+            rpy = json.loads(
+                out["reason"].split("orientation_rpy=")[1].split(" rad")[0]
+            )
+            out = robot.move_to(xyz=target, arm=side, orientation_rpy=rpy).data
+            assert len(previews) == 4
+        else:
+            assert "transport_tilt" in out["reason"]
+        assert out["status"] == "ok" and len(sent) == 1
+        actual, tool = robot._pose(side, pose)
+        np.testing.assert_allclose(env.coordinates.points(actual), target, atol=1e-8)
+        assert np.rad2deg(np.arccos(-tool[2, 2])) == pytest.approx(8, abs=0.06)
+        assert tool[1, 2] * xyz[1] < 0
+        # A horizontal carry keeps the selected orientation despite measured drift.
+        set_pose(target, Rotation.from_euler("x", 0.01).as_matrix() @ tool)
+        across = target + [0.02, 0, 0]
+        robot.move_to(xyz=across, arm=side)
+        np.testing.assert_allclose(robot._pose(side, pose)[1], tool, atol=1e-8)
+        # A descent restores the original orientation unless explicitly overridden.
+        override = [np.pi, 0.0, 0.25] if case == "override" else None
+        result = robot.move_to(
+            xyz=across - [0, 0, 0.05], arm=side, orientation_rpy=override
+        ).data
+        expected = (
+            Rotation.from_euler("xyz", override).as_matrix() if override else down
+        )
+        np.testing.assert_allclose(robot._pose(side, pose)[1], expected, atol=1e-8)
+        assert ("transport_orientation_restored" in result.get("reason", "")) == (
+            override is None
+        )
+        assert side not in robot._transport
+        assert len(sent) == 3

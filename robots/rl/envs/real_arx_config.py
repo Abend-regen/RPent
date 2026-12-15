@@ -58,7 +58,18 @@ class _Perception(_Settings):
         return self
 
 
+class _OpenFingers(_Settings):
+    half_width_m: PositiveFloat
+    half_depth_m: PositiveFloat
+    extension_m: PositiveFloat
+    table_clearance_m: float = Field(ge=0)
+
+
 class _Motion(_Settings):
+    open_fingers: _OpenFingers | None = None
+    tcp_recheck_m: float = Field(default=0.008, gt=0, le=0.008)
+    transport_tilts_deg: list[PositiveFloat] = Field(default_factory=list, max_length=4)
+    transport_joint_margin_deg: PositiveFloat = 3.0
     hover_clearances_m: list[PositiveFloat] = Field(min_length=1)
     hover_match_m: float = Field(gt=0, le=0.008)
     return_radius_m: PositiveFloat
@@ -66,13 +77,12 @@ class _Motion(_Settings):
     return_min_progress_m: PositiveFloat
     placement_xy_tolerance_m: float = Field(gt=0, le=0.015)
     placement_tilt_deg: float = Field(gt=0, le=8)
-    release_clearance_m: PositiveFloat
-    max_placement_adjustment_m: float = Field(gt=0, le=0.030)
-    support_radius_m: PositiveFloat
-    support_agreement_m: PositiveFloat
 
     @model_validator(mode="after")
     def _validate_distances(self):
+        angles = self.transport_tilts_deg
+        if angles != sorted(set(angles)) or (angles and angles[-1] > 12):
+            raise ValueError("transport_tilts_deg must increase up to 12 degrees")
         if self.hover_clearances_m != sorted(
             set(self.hover_clearances_m), reverse=True
         ):

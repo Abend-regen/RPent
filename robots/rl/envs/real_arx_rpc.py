@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import hashlib
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -28,6 +29,7 @@ from scipy.spatial.transform import Rotation
 
 from robots.arx5.env_client import Arx5EnvClient
 from robots.arx5.observation import ArxConfig, PoseError, SnapshotClient, pose_matrix
+from robots.arx5.thresholds import BASELINE
 from robots.rl.envs.real_arx_config import ArxEvaluation
 from robots.rl.envs.real_franka_common import normalize_realsense_depth_m
 from robots.rl.geometry import Coordinates, grasp_axes
@@ -37,6 +39,27 @@ logger = get_logger("real_arx")
 
 # Motor settling between contact and transport is larger than sample-to-sample jitter.
 CONTACT_DRIFT_RAD = 0.20
+# Bound deviation from the commanded path, not the remaining travel to the goal.
+REPLAN_POSITION_M = BASELINE.replan_position_m
+REPLAN_ROTATION_RAD = 0.15
+
+
+def _same_wrist(first: dict, current: dict) -> bool:
+    """Compare measured wrist poses independently of gripper travel."""
+    a, b = pose_matrix(first), pose_matrix(current)
+    return (
+        np.linalg.norm(a[:3, 3] - b[:3, 3]) <= BASELINE.model_feedback_m
+        and Rotation.from_matrix(a[:3, :3].T @ b[:3, :3]).magnitude()
+        <= BASELINE.rotation_rad
+    )
+
+
+def _same_hold(first: dict, current: dict) -> bool:
+    return (
+        _same_wrist(first, current)
+        and abs(first["gripper_position_rad"] - current["gripper_position_rad"])
+        <= BASELINE.gripper_endpoint_rad
+    )
 
 
 def _depth_ranges(ranges: dict, cfg: ArxConfig) -> dict[str, tuple[float, float]]:
@@ -62,7 +85,6 @@ def _depth_ranges(ranges: dict, cfg: ArxConfig) -> dict[str, tuple[float, float]
 class _Contact:
     token: str
     opening: float
-    pickup_z: float
 
 
 class ArxStation:
@@ -87,7 +109,6 @@ class ArxStation:
         self.motion = settings.motion
         self.depth_ranges = _depth_ranges(settings.depth_range_m, cfg)
         self._warmed_up = False
-        self._release_tokens: dict[str, str] = {}
         self._contacts: dict[str, _Contact] = {}
         self.active = ("left", "right") if arm == "dual" else (arm,)
         self.bases = {
@@ -314,145 +335,211 @@ class ArxStation:
         return (
             contact is not None
             and contact.token == reading["control"]["token"]
-            and reading["gripper_closed_rad"] + 0.10
+            and reading["gripper_closed_rad"] + BASELINE.gripper_endpoint_rad
             < opening
-            < reading["gripper_open_rad"] - 0.10
+            < reading["gripper_open_rad"] - BASELINE.gripper_endpoint_rad
             and abs(opening - contact.opening) <= CONTACT_DRIFT_RAD
         )
 
-    def _recheck_move(
+    def _repeat_close(self, side: str, reading: dict) -> dict:
+        """Reobserve a verified contact instead of closing against it again."""
+        fresh = self.observe(side)
+        before, state = reading["state"], fresh["state"]
+        stable = (
+            fresh["control"] == reading["control"]
+            and self.has_contact(side, reading)
+            and self.has_contact(side, fresh)
+            and state["observed_at_s"] > before["observed_at_s"]
+            and all(
+                np.max(np.abs(s["joint_velocities_rad_s"])) <= BASELINE.stationary_rad_s
+                for s in (before, state)
+            )
+            and _same_hold(before, state)
+        )
+        if not stable:
+            self._contacts.pop(side, None)
+        logger.info(
+            "ARX5 %s repeated close: contact_verified=%s command_sent=False",
+            side,
+            stable,
+        )
+        return {
+            "status": "stationary_contact" if stable else "contact_changed",
+            "ok": stable,
+            "command_sent": False,
+            "control": fresh["control"],
+            "feedback": state,
+        }
+
+    def _pose_check(
         self,
-        side: str,
         reading: dict,
         params: dict,
-        result: dict,
-        *,
-        after_release: bool,
         contact: _Contact | None,
-    ) -> dict:
-        """Verify a known travel timeout without sending a second move."""
-        before = reading["state"]
+        *,
+        replan: bool = False,
+        hold_sent: bool = False,
+    ) -> Callable[[dict], bool] | None:
+        """Verify the commanded pose and grip independently of the path taken."""
+        before = reading["state"]["gripper_position_rad"]
         open_rad = reading["gripper_open_rad"]
+        margin = BASELINE.gripper_endpoint_rad
+        if contact is None and abs(before - open_rad) > margin:
+            return None
         wrist = Rotation.from_quat(params["quaternion_xyzw"])
-        center = np.asarray(params["xyz"]) + wrist.apply(self.offset)
-        base = self.bases[side]
-        goal = base[:3, :3] @ center + base[:3, 3]
-        start_j6 = pose_matrix(before)
-        start, _ = self.tcp_pose(side, start_j6)
-        lateral = np.linalg.norm(goal[:2] - start[:2])
-        rise = goal[2] - start[2]
-        low_start = start[2] < 0.10
-        # An equivalent jaw target may correct a small tracking offset.
-        turn = (Rotation.from_matrix(start_j6[:3, :3]).inv() * wrist).magnitude()
-        same_orientation = turn <= np.deg2rad(3)
-        straight_lift = lateral <= 0.005 and rise > lateral and same_orientation
-        if not (start[2] >= 0 and goal[2] >= 0.10):
-            return result
-
-        minimum_z = 0.0
-        if contact is not None:
-            # A load may be lifted or carried level, never lowered on a relaxed check.
-            if (
-                rise < -1e-9
-                or not same_orientation
-                or (low_start and not straight_lift)
-            ):
-                return result
-            # For a straight lift, measure clearance relative to the contact pose.
-            minimum_z = contact.pickup_z + 0.040
-            if not straight_lift:
-                minimum_z = max(minimum_z, 0.10)
-                if start[2] < minimum_z:
-                    return result
-            if goal[2] < minimum_z:
-                return result
-        else:
-            if abs(before["gripper_position_rad"] - open_rad) > 0.10 or -rise > lateral:
-                return result
-            if low_start:
-                if not (after_release and straight_lift):
-                    return result
-                minimum_z = 0.10
+        goal = np.asarray(params["xyz"])
+        center = goal + wrist.apply(self.offset)
+        start = np.asarray(reading["state"]["tcp_xyz_m"])
+        travel = goal - start
+        length_sq = travel @ travel
 
         def reached(state: dict) -> bool:
             opening = state["gripper_position_rad"]
             if contact is None:
-                stable = abs(opening - open_rad) <= 0.10
+                stable = abs(opening - open_rad) <= margin
             else:
                 stable = (
-                    reading["gripper_closed_rad"] + 0.10 < opening < open_rad - 0.10
+                    reading["gripper_closed_rad"] + margin < opening < open_rad - margin
                     and abs(opening - contact.opening) <= CONTACT_DRIFT_RAD
-                    and abs(opening - before["gripper_position_rad"]) <= 0.15
+                    and abs(opening - before) <= 0.15
                 )
-            actual = pose_matrix(state)
-            measured, _ = self.tcp_pose(side, actual)
-            if not stable or measured[2] < minimum_z:
+            if not stable:
                 return False
             error = PoseError.measure(state, center, wrist, self.offset)
-            if error.within_tolerance:
-                return True
-            # Allow more vertical settling error only during high, open travel.
-            # Keep both lateral limits and the angle bound for alignment.
-            j6_delta = base[:3, :3] @ (actual[:3, 3] - params["xyz"])
-            return (
-                contact is None
-                and not low_start
-                and measured[2] >= 0.10
-                and max(error.tcp_m, error.j6_m) <= 0.008 + 1e-12
-                and np.linalg.norm(measured[:2] - goal[:2]) <= 0.005 + 1e-12
-                and np.linalg.norm(j6_delta[:2]) <= 0.005 + 1e-12
-                and error.angle_deg <= 3 + 1e-12
-            )
+            if replan:
+                if np.deg2rad(error.angle_deg) > REPLAN_ROTATION_RAD:
+                    return False
+                if max(error.tcp_m, error.j6_m) <= REPLAN_POSITION_M:
+                    return True
+                # The controller interpolates J6 along a straight segment. A
+                # stationary shortfall can pause the batch without ending the episode.
+                if length_sq <= 1e-12:
+                    return False
+                fraction = (np.asarray(state["tcp_xyz_m"]) - start) @ travel / length_sq
+                if fraction <= 0:
+                    # A stalled move can stop at its start, including encoder
+                    # jitter. Only a measured hold can count as no progress.
+                    return hold_sent and _same_wrist(reading["state"], state)
+                if fraction >= 1:
+                    return False
+                expected = center - (1 - fraction) * travel
+                deviation = PoseError.measure(state, expected, wrist, self.offset)
+                return max(deviation.tcp_m, deviation.j6_m) <= REPLAN_POSITION_M
+            return error.within_limits(tcp_m=self.motion.tcp_recheck_m)
 
-        if not reached(result["feedback"]):
-            return result
-        checked = self.clients[side].recheck(
-            result,
-            pose_reached=reached,
-            gripper_mode=None,
-            opening_before=before["gripper_position_rad"],
-            gripper_limits=(open_rad, reading["gripper_closed_rad"]),
-        )
-        logger.info(
-            "ARX5 %s move recheck after not_reached: %s", side, checked["status"]
-        )
-        return checked
+        return reached
 
     def command(self, side: str, reading: dict, method: str, **params: Any) -> dict:
         """Send once. Cancel and disable further motion on uncertain delivery."""
-        token = self._motion_token(side, reading)
-        after_release = self._release_tokens.pop(side, None) == token
+        self._motion_token(side, reading)
         contact_valid = side not in self._contacts or self.has_contact(side, reading)
-        contact = self._contacts.pop(side, None)
         client = self.clients[side]
+        gripper = method == "set_gripper"
+        closing = gripper and params["mode"] == "close"
         try:
+            if closing and side in self._contacts:
+                return self._repeat_close(side, reading)
+            contact = self._contacts.get(side)
+            check = None
+            if method == "move_interpolated_pose" and contact_valid:
+                check = self._pose_check(reading, params, contact)
+            limits = reading.get("motion_limits", {})
+            if limits.get("per_command_recheck"):
+                if method == "move_interpolated_pose":
+                    if check is not None and limits.get("hold_on_stall"):
+                        params["early_recheck"] = "hold"
+                    elif check is not None and limits.get("partial_recheck"):
+                        params["early_recheck"] = "partial"
+                    else:
+                        params["early_recheck"] = check is not None
+                elif closing or (gripper and limits.get("partial_recheck")):
+                    params["early_recheck"] = True
             result = client.command(method, reading, **params)
+            received = time.monotonic()
+            initial_status = result["status"]
+            samples = {}
             if (
                 method == "move_interpolated_pose"
-                and result["status"] == "not_reached"
+                and initial_status == "not_reached"
+                and result.get("feedback")
+            ):
+                samples["initial"] = result["feedback"]
+            if (
+                initial_status == "not_reached"
                 and result["command_sent"] is True
                 and result.get("feedback")
                 and not result["control"]["ready"]
-                and contact_valid
+                and (gripper or check is not None)
             ):
-                result = self._recheck_move(
-                    side,
-                    reading,
-                    params,
-                    result,
-                    after_release=after_release,
-                    contact=contact,
+                initial = result["feedback"]
+                on_path = (
+                    self._pose_check(
+                        reading,
+                        params,
+                        contact,
+                        replan=True,
+                        hold_sent=result.get("hold_sent", False),
+                    )
+                    if not gripper
+                    else None
                 )
-            if method == "set_gripper" and params["mode"] == "close":
+
+                def can_pause(state: dict) -> bool:
+                    if not _same_hold(initial, state):
+                        return False
+                    if gripper:
+                        # A jam or unconfirmed contact must stop the batch before a lift.
+                        opening = state["gripper_position_rad"]
+                        return reading["gripper_closed_rad"] <= opening <= reading[
+                            "gripper_open_rad"
+                        ] and _same_wrist(reading["state"], state)
+                    return on_path is not None and on_path(state)
+
                 result = client.recheck(
                     result,
-                    pose_reached=None,
-                    gripper_mode="close",
+                    pose_reached=check,
+                    stationary_partial=can_pause,
+                    samples=samples if not gripper else None,
+                    gripper_mode=params["mode"] if gripper else None,
                     opening_before=reading["state"]["gripper_position_rad"],
                     gripper_limits=(
                         reading["gripper_open_rad"],
                         reading["gripper_closed_rad"],
                     ),
+                )
+            if samples:
+                wrist = Rotation.from_quat(params["quaternion_xyzw"])
+                center = np.asarray(params["xyz"]) + wrist.apply(self.offset)
+                for stage, state in samples.items():
+                    residual = PoseError.measure(state, center, wrist, self.offset)
+                    logger.info(
+                        "ARX5 %s recheck motion_id=%s stage=%s tcp_mm=%.3f j6_mm=%.3f "
+                        "angle_deg=%.3f max_speed_rad_s=%.4f opening_rad=%.4f "
+                        "pose_and_grip_ok=%s status=%s",
+                        side,
+                        result.get("motion_id"),
+                        stage,
+                        residual.tcp_m * 1000,
+                        residual.j6_m * 1000,
+                        residual.angle_deg,
+                        np.max(np.abs(state["joint_velocities_rad_s"])),
+                        state["gripper_position_rad"],
+                        check is not None and check(state),
+                        result["status"],
+                    )
+            if result.get("motion_id"):
+                logger.info(
+                    "ARX5 %s %s motion_id=%s controller=%s status=%s plateau=%s hold_sent=%s timing_ms=%s recheck_ms=%.1f error=%s",
+                    side,
+                    method,
+                    result["motion_id"],
+                    initial_status,
+                    result["status"],
+                    result.get("plateau"),
+                    result.get("hold_sent", False),
+                    result.get("timing_ms"),
+                    (time.monotonic() - received) * 1000,
+                    result.get("error"),
                 )
             if (
                 result["status"] == "execution_unknown"
@@ -460,19 +547,12 @@ class ArxStation:
                 or not result.get("control", {}).get("ready")
             ):
                 self.allow_motion = False
-            elif (
-                method == "set_gripper"
-                and params["mode"] == "open"
-                and result["command_sent"] is True
-                and result["status"] == "completed"
-                and result["ok"]
-            ):
-                self._release_tokens[side] = result["control"]["token"]
-            elif (
-                result["command_sent"] is True
-                and result.get("feedback")
-                and result["ok"]
-            ):
+            elif result["command_sent"] is True:
+                self._contacts.pop(side, None)
+                if not result.get("feedback") or not (
+                    result["ok"] or result["status"] == "stationary_partial"
+                ):
+                    return result
                 feedback = result["feedback"]
                 opening = feedback["gripper_position_rad"]
                 if (
@@ -480,10 +560,7 @@ class ArxStation:
                     and params["mode"] == "close"
                     and result["status"] == "stationary_contact"
                 ):
-                    pickup, _ = self.tcp_pose(side, pose_matrix(feedback))
-                    self._contacts[side] = _Contact(
-                        result["control"]["token"], opening, pickup[2]
-                    )
+                    self._contacts[side] = _Contact(result["control"]["token"], opening)
                 elif (
                     method == "move_interpolated_pose"
                     and contact
@@ -491,7 +568,7 @@ class ArxStation:
                     and abs(opening - contact.opening) <= CONTACT_DRIFT_RAD
                 ):
                     self._contacts[side] = _Contact(
-                        result["control"]["token"], contact.opening, contact.pickup_z
+                        result["control"]["token"], contact.opening
                     )
             return result
         except (Exception, KeyboardInterrupt):
