@@ -18,7 +18,7 @@ Both modes need two arm services, two SocketCAN interfaces and three RealSense R
 
 Both modes use table axes (+X forward, +Y left, +Z up). The policy commands the grasp tool centre point (TCP) in centimetres and roll, pitch and yaw in radians. Calibration and SDK positions use metres. The confirmation prompt shows the base-relative J6 command, so its XYZ differs from the policy's grasp target.
 
-ARX5 and Franka share the unified V2 episode loop (`run_toolkit_episode`): `view_env` on its own, up to eight parallel `segment` or `back_project` reads per turn (`max_parallel_read_calls=8`), or up to four sequential actions in `execute_actions` (`max_actions_per_call=4`), with `max_output_retries=1`. Both `v2-s80` and `base` inherit the unified V2 decoding defaults (`temperature=1.0`, `top_p=0.95`, `top_k=20`, `seed=None`, `thinking=True`, `max_tokens=8192`) and dynamic history compaction (`context_window=65536`, `compaction_max_tokens=48000`, `keep_messages=10`, `keep_recent_images=4`, `keep_recent_thinking=4`, `preserve_opening_images=True`). The operator judges success.
+ARX5 and Franka share the unified V2 episode loop (`run_toolkit_episode`): `view_env` on its own, up to eight parallel `segment` or `back_project` reads per turn (`max_parallel_read_calls=8`), or up to four sequential actions in `execute_actions` (`max_actions_per_call=4`), with `max_output_retries=1`. All checkpoints inherit the unified V2 decoding defaults (`temperature=1.0`, `top_p=0.95`, `top_k=20`, `seed=None`, `thinking=True`, `max_tokens=8192`) and dynamic history compaction (`context_window=65536`, `compaction_max_tokens=48000`, `keep_messages=10`, `keep_recent_images=4`, `keep_recent_thinking=4`, `preserve_opening_images=True`). The operator judges success.
 
 ## 2. Prepare and start the services
 
@@ -26,9 +26,9 @@ ARX5 and Franka share the unified V2 episode loop (`run_toolkit_episode`): `view
 
 Follow the [station setup](../../tools/rl/real_arx/README.md) for Ubuntu 24.04 x86_64, the Python 3.11 evaluator, the Python 3.12 hardware environment, RLinf and the ARX5 SDK. Keep measured values in the local `station.yaml` and evaluator options in `eval.yaml`. The [station](../arx5/config/example.yaml) and [evaluation](configs/real_arx.example.yaml) templates contain examples.
 
-For model trials, use the [SGLang and SAM3 instructions](../../tools/rl/real_franka/README.md) from the Franka setup. The evaluator accepts only `http://127.0.0.1` endpoints. Forward remote services to the control host first. The example uses `Qwen3.8-27B-V2-Stage1-Step80` on port 30122 and SAM3 on 44879.
+For model trials, use the [SGLang and SAM3 instructions](../../tools/rl/real_franka/README.md) from the Franka setup. The evaluator accepts only `http://127.0.0.1` endpoints. Forward remote services to the control host first.
 
-From the RPent root, define these helpers in each terminal. Adjust `RIG` and the task to match the station.
+From the RPent root, define these helpers in each terminal. Adjust `RIG` to match the station.
 
 ```bash
 export RIG="$HOME/arx5-station"
@@ -38,20 +38,17 @@ arx_edge() {
 arx_eval() {
   RPENT_RUNS_DIR="$RIG/runs" "$RIG/eval/bin/python" -m tools.rl.run_real_arx --config "$RIG/eval.yaml" "$@"
 }
-arx_trial() {
-  arx_eval --model v2-s80 --model-url http://127.0.0.1:30122/v1 \
-    --sam3-endpoint http://127.0.0.1:44879 \
-    --task "Pick up the red cube and place it onto the blue plate." "$@"
-}
 ```
 
 ### 2.2 Check configuration and connect the arms
+
+In `$RIG/eval.yaml`, set `arm`, `task`, `inference.model_url` and `inference.sam3_endpoint`. Set `inference.model_name` to the exact ID returned by `/v1/models`.
 
 Before starting hardware services, validate both the midpoint and the active mount offline. These commands open no device connections.
 
 ```bash
 arx_eval --arm dual --check
-arx_eval --arm right --check
+arx_eval --check
 ```
 
 Check that the workspace is clear, an operator has access to the emergency stop and the CAN interfaces match `eval.yaml`. Starting a service connects the SDK and may change motor state. Use the same lock directory for both services. Leave motion disabled for the checks in section 3.
@@ -87,7 +84,7 @@ Compare the offline output with physical measurements. A small `max_roundtrip_er
 In a third terminal, record all three views without a model.
 
 ```bash
-arx_eval --arm dual --observe-only
+arx_eval --arm dual --capture-only
 ```
 
 Open the newest directory under `$RIG/runs`. Check `station_check.json`, `observation.json`, the images and `<camera>_calibration.json/00.json` against the installed cameras. Check serials in `station.yaml` and verify the view assignments, dimensions and intrinsics.
@@ -101,22 +98,22 @@ Depth arrives in metres. The default `depth_range_m` keeps 0.05–5 m, rejecting
 ### 3.3 Inspect the first proposed action
 
 ```bash
-arx_trial --arm right --observe-only
+arx_eval --observe-only
 ```
 
-With a model URL, `--observe-only` allows perception calls and stops before the first action batch. In `conversation.json`, compare the cube and plate masks, `world_xyz`, `top_z_cm` and the proposed TCP pose. Check the physical clearance above the object and the plate rim.
+With a model URL, `--observe-only` allows perception calls and stops before the first action batch. Check the effective settings in `experiment.json`. In `conversation.json`, compare the object and target masks, `world_xyz`, `top_z_cm` and the proposed TCP pose. Check the physical clearance above the object and the plate rim.
 
 ## 4. Run a trial and reset
 
 Restart each participating arm service with `--enable-motion`. Add `--enable-joint-home` if you plan to preview or execute a joint reset. For a single-arm trial, leave the other service running. Use per-command confirmation for the first trial.
 
 ```bash
-arx_trial --arm right --confirm
+arx_eval --confirm
 ```
 
 - **Command confirmation.** At `[CONFIRM ARX5]`, Enter executes the displayed command and `n` cancels the trial. At `[Operator]`, Enter continues, `s` records success and `f` records failure. With `--no-confirm`, type `s` or `f` followed by Enter in the terminal.
 - **Result.** Check `success` and `stop_reason` in `outcome.json`. The policy can start another pickup if the operator has yet to mark success. `Ctrl+C` during the episode records `keyboard_interrupt` as unsuccessful.
-- **Other arms and checkpoints.** Use `--arm left` or `--arm dual` with a task and workspace suitable for those arms. For `Qwen3.8-27B-Base`, change the helper to `--model base` and the matching model URL, for example port 30100.
+- **Other arms and checkpoints.** Use `--arm left` or `--arm dual` with a task and workspace suitable for those arms. For another batch, copy `eval.yaml` to `$RIG/eval-b.yaml`, edit the copy and run `arx_eval --config "$RIG/eval-b.yaml" --check`. The `station` path is relative to the selected file.
 
 To preview a return to the measured `home_joints_rad`, use the reset tool separately.
 
@@ -144,7 +141,7 @@ Match the action and result in `conversation.json` to the same step in `states.j
 
 | Symptom | Evidence or cause | Current handling and operator check |
 |---|---|---|
-| `ik_rejected` above the cube | A high hover can be unreachable even when the grasp is reachable. Check the rejected path segment. | For a downward approach with open jaws with a reliable matching head mask, the evaluator previews lower targets 7, 6 and 5 cm above the top. The first feasible pose is a suggestion. A new request still needs path preview and any configured confirmation. IK does not check obstacle clearance. |
+| `ik_rejected` above the cube | A high hover can be unreachable even when the grasp is reachable. Check the rejected path segment. | For a downward approach with open jaws and a reliable head mask, the evaluator previews lower targets. The default clearances are 7, 6 and 5 cm above the top. The first feasible pose is a suggestion. A new request still needs path preview and any configured confirmation. IK does not check obstacle clearance. |
 | The wrist stays tilted on retry | The retry supplied XYZ alone after a successful hover preview. | With matching observation and control token, a retry within 8 mm in XY and Z can reuse the suggested orientation (`hover_orientation_restored`). If `approach_orientation_missing` appears, specify the full pose. |
 | The wrist turns nearly 180° or barely turns | Parallel jaws allow two equivalent finger orientations. In one transport replay, selecting the nearer pose reduced a requested 178.93° turn to 1.80°. | `parallel_jaw_flip` identifies the alternative. Only open jaws can try the other branch after IK rejection. Confirmed transport uses the preferred pose and preserves deliberate in-place turns. Set `parallel_jaw_symmetry: false` for direction-sensitive loads. |
 | Return translation and rotation happen separately | An XYZ-only waypoint normally retains the current orientation. | With the jaws open, the start, current and target TCP positions must all be at least 10 cm above the table. If the target is at least 2 cm closer to the start and within 4 cm of it, `start_orientation_restored` combines both in one move. From 4 to 8 cm it tries restoration only after IK rejection. An explicit orientation takes priority. |

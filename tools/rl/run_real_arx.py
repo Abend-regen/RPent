@@ -22,10 +22,14 @@ import os
 from contextlib import closing
 from datetime import datetime
 from pathlib import Path
-from urllib.parse import urlsplit
 
+import yaml
+
+from robots.rl.envs.real_arx_config import ArxEvaluation
 from robots.rl.envs.real_arx_rpc import ArxStation
+from robots.rl.envs.registry import default_max_turns
 from robots.rl.toolkit import RLToolkit
+from robots.rl.units import default_image_size
 from rpent.utils.logging import get_logger, init_output_dir
 from tools.rl.run_real_franka import _build_sam3_client, run_toolkit_episode
 
@@ -40,14 +44,41 @@ def _confirm(command: str) -> bool:
     return answer.strip().lower() in {"", "y", "yes"}
 
 
+def _settings(
+    args: argparse.Namespace, parser: argparse.ArgumentParser
+) -> ArxEvaluation:
+    """Resolve a trial before opening an RPC connection or creating artifacts."""
+    keys = ("model_name", "model_url", "sam3_endpoint")
+    overrides = {
+        k: getattr(args, k) for k in ("arm", "task") if getattr(args, k) is not None
+    }
+    overrides["inference"] = {
+        k: getattr(args, k) for k in keys if getattr(args, k) is not None
+    }
+    if args.capture_only:
+        if args.confirm or args.no_confirm or args.model_url or args.model_name:
+            parser.error("--capture-only cannot be combined with motion or model flags")
+        overrides["inference"].update(model_url=None, model_name=None)
+    try:
+        settings = ArxEvaluation.load(args.config, overrides=overrides)
+    except (OSError, ValueError, yaml.YAMLError) as exc:
+        parser.error(str(exc))
+    if (args.confirm or args.no_confirm) and not settings.inference.model_url:
+        parser.error("Motion requires --model-url or inference.model_url")
+    return settings
+
+
 def main(argv: list[str] | None = None) -> None:
     """Check a calibration, record one observation, or run a local V2 episode."""
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--config", type=Path, required=True)
-    parser.add_argument("--arm", choices=("right", "left", "dual"), default="right")
     parser.add_argument(
-        "--task", default="Pick up the red cube and place it onto the white plate."
+        "--capture-only",
+        action="store_true",
+        help="Record RGB-D without calling the model or SAM3.",
     )
+    parser.add_argument("--arm", choices=("right", "left", "dual"))
+    parser.add_argument("--task", help="Override the configured task instruction.")
     parser.add_argument("--output-dir", type=Path)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument(
@@ -66,31 +97,48 @@ def main(argv: list[str] | None = None) -> None:
     mode.add_argument(
         "--no-confirm", action="store_true", help="Allow autonomous physical commands."
     )
-    parser.add_argument("--model", choices=("v2-s80", "base"), default="v2-s80")
     parser.add_argument(
-        "--model-url",
-        help="Local OpenAI-compatible /v1 endpoint. Omit for a single RGB-D observation.",
+        "--model-name", help="Override inference.model_name with the served model ID."
     )
-    parser.add_argument("--sam3-endpoint", default="http://127.0.0.1:44879")
+    parser.add_argument(
+        "--model-url", help="Override the local OpenAI-compatible /v1 endpoint."
+    )
+    parser.add_argument("--sam3-endpoint", help="Override the local SAM3 RPC endpoint.")
     args = parser.parse_args(argv)
     motion = args.confirm or args.no_confirm
-    if motion and not args.model_url:
-        parser.error("Motion requires an explicit local --model-url")
-    for url in (args.model_url, args.sam3_endpoint):
-        if url and (
-            urlsplit(url).scheme != "http" or urlsplit(url).hostname != "127.0.0.1"
-        ):
-            parser.error("Expected a local http://127.0.0.1 endpoint")
-    with closing(
-        ArxStation(args.config, args.arm, args.task, allow_motion=motion)
-    ) as station:
+
+    settings = _settings(args, parser)
+    env_name = "real_dual_arx" if settings.arm == "dual" else "real_arx"
+    inf = settings.inference.model_dump()
+    if inf["max_turns"] is None:
+        inf["max_turns"] = default_max_turns(env_name)
+    if inf["image_size"] is None:
+        inf["image_size"] = default_image_size(env_name)
+    with closing(ArxStation(settings, allow_motion=motion)) as station:
+        experiment = settings.model_dump(exclude={"station", "can_ports"})
+        experiment.update(
+            batch=args.config.stem,
+            mode=next(
+                (
+                    name
+                    for name in ("check", "capture_only", "confirm", "no_confirm")
+                    if getattr(args, name)
+                ),
+                "observe_only",
+            ),
+            inference=inf,
+            station_sha256=station.station_sha256,
+            depth_range_m=station.depth_ranges,
+        )
+
         if args.check:
             init_output_dir(args.config.parent, file_log=False)
             logger.info(
                 "ARX5 %s offline calibration %s",
-                args.arm,
+                settings.arm,
                 json.dumps(station.calibration),
             )
+            logger.info("ARX5 evaluation settings %s", json.dumps(experiment))
             return
         output = args.output_dir or Path(
             os.environ.get("RPENT_RUNS_DIR", "runs/real_arx")
@@ -100,9 +148,14 @@ def main(argv: list[str] | None = None) -> None:
         (output / "station_check.json").write_text(
             json.dumps(station.calibration, indent=2)
         )
-        sam3 = _build_sam3_client(args.sam3_endpoint) if args.model_url else None
+        (output / "experiment.json").write_text(
+            json.dumps(experiment, indent=2, ensure_ascii=False), encoding="utf-8"
+        )
+        sam3 = (
+            _build_sam3_client(inf["sam3_endpoint"]) if inf.get("model_url") else None
+        )
         toolkit = RLToolkit(
-            environment="real_dual_arx" if args.arm == "dual" else "real_arx",
+            environment=env_name,
             runtime_kwargs={
                 "env": station,
                 "sam3_client": sam3,
@@ -111,8 +164,11 @@ def main(argv: list[str] | None = None) -> None:
             output_dir=output,
             record_artifacts=True,
             include_jaw_mm=False,
+            image_size=inf["image_size"],
+            max_actions_per_call=inf["max_actions_per_call"],
+            reasoning=inf["thinking"],
         )
-        if not args.model_url:
+        if not inf.get("model_url"):
             with closing(toolkit):
                 observation = toolkit.initial_observation()
                 (output / "observation.json").write_text(
@@ -120,16 +176,10 @@ def main(argv: list[str] | None = None) -> None:
                 )
                 logger.info("Recorded ARX5 observation at %s", output)
             return
-        base = args.model == "base"
         run_toolkit_episode(
             toolkit,
-            {
-                "model_name": "Qwen3.8-27B-Base"
-                if base
-                else "Qwen3.8-27B-V2-Stage1-Step80",
-                "model_url": args.model_url,
-            },
-            task=args.task,
+            inf,
+            task=settings.task,
             observe_only=not motion,
             close_env=False,
             output_dir=output,

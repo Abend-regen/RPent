@@ -18,6 +18,7 @@ import json
 import sys
 import zlib
 from contextlib import ExitStack, closing
+from pathlib import Path
 from threading import Thread
 from types import SimpleNamespace
 
@@ -28,10 +29,13 @@ import yaml
 from robots.arx5.cameras import capture_observation
 from robots.arx5.env_server import Arx5StatusFacade
 from robots.arx5.motion import Arx5Motion
+from robots.rl.envs.real_arx_config import ArxEvaluation
 from robots.rl.envs.real_arx_rpc import ArxStation
 from robots.rl.toolkit import RLToolkit
 from rpent.utils.rpc.http_rpc import HttpRpcServer
 from tools.rl import run_real_arx, run_real_franka
+
+_CONFIGS = Path(run_real_arx.__file__).resolve().parents[2] / "robots/rl/configs"
 
 
 @pytest.fixture
@@ -108,15 +112,10 @@ def station(tmp_path):
                 },
             }
         config = tmp_path / "eval.yaml"
-        config.write_text(
-            yaml.safe_dump(
-                {
-                    "station": "station.yaml",
-                    "can_ports": ports,
-                    "jaw_axis_j6": [0, 1, 0],
-                }
-            )
-        )
+        settings = yaml.safe_load((_CONFIGS / "real_arx.example.yaml").read_text())
+        settings["can_ports"] = ports
+        settings["inference"].update(model_name=None, model_url=None)
+        config.write_text(yaml.safe_dump(settings))
         (tmp_path / "station.yaml").write_text(
             yaml.safe_dump(
                 {"arms": arms, "cameras": cameras, "j6_to_tcp_m": [0.12, 0, 0]}
@@ -199,8 +198,237 @@ def test_check_and_capture(station, tmp_path):
     assert not calls
 
 
+def test_arx_template_matches_v2_defaults():
+    settings = ArxEvaluation.load(_CONFIGS / "real_arx.example.yaml")
+    for arm in ("single", "dual"):
+        example = _CONFIGS / f"real_franka_{arm}.example.yaml"
+        shared = yaml.safe_load(example.read_text())["inference"]
+        for key in (
+            "temperature",
+            "top_p",
+            "top_k",
+            "seed",
+            "max_tokens",
+            "context_window",
+            "compaction_max_tokens",
+            "keep_messages",
+            "keep_recent_images",
+            "keep_recent_thinking",
+            "preserve_opening_images",
+            "max_actions_per_call",
+            "max_parallel_read_calls",
+            "max_output_retries",
+        ):
+            assert getattr(settings.inference, key) == shared[key]
+
+
+def test_standalone_trial_and_effective_settings(station, tmp_path, monkeypatch):
+    config, calls, _, _ = station
+    profile = yaml.safe_load(config.read_text())
+    profile.update(arm="dual", task="batch task", station="../station.yaml")
+    profile["inference"].update(
+        model_name="batch",
+        model_url="http://127.0.0.1:8001/v1",
+        sam3_endpoint="http://127.0.0.1:40000",
+        temperature=0.7,
+        max_tokens=2048,
+    )
+    profile["perception"]["segment_min_score"] = 0.4
+    profile["motion"]["hover_clearances_m"] = [0.09, 0.06]
+    profile["depth_range_m"]["head"] = [0.1, 1.5]
+    batch = tmp_path / "batches" / "trial.yaml"
+    batch.parent.mkdir()
+    batch.write_text(yaml.safe_dump(profile))
+    before = batch.read_bytes()
+    # There is no implicit overlay from a nearby eval.yaml.
+    config.write_text("invalid: true")
+    requests = []
+
+    def response(client, **kwargs):
+        requests.append(kwargs)
+        return {
+            "choices": [
+                {
+                    "message": {"role": "assistant", "content": ""},
+                    "finish_reason": "length",
+                }
+            ]
+        }
+
+    monkeypatch.setattr(run_real_franka, "_call_vlm", response)
+    monkeypatch.setattr(run_real_arx, "_build_sam3_client", lambda url: None)
+    output = tmp_path / "episode"
+    run_real_arx.main(
+        [
+            "--config",
+            str(batch),
+            "--task",
+            "CLI task",
+            "--output-dir",
+            str(output),
+            "--observe-only",
+        ]
+    )
+    assert requests[0]["model_name"] == "batch"
+    assert requests[0]["model_url"] == "http://127.0.0.1:8001/v1"
+    assert requests[0]["max_tokens"] == 2048
+    record = json.loads((output / "experiment.json").read_text())
+    assert record["batch"] == "trial" and record["task"] == "CLI task"
+    assert record["mode"] == "observe_only"
+    assert record["arm"] == "dual" and record["inference"]["max_turns"] == 50
+    assert record["inference"]["sam3_endpoint"] == "http://127.0.0.1:40000"
+    assert (
+        record["inference"]["temperature"] == 0.7
+        and record["inference"]["seed"] is None
+    )
+    assert record["motion"]["hover_clearances_m"] == [0.09, 0.06]
+    assert record["perception"]["segment_min_score"] == 0.4
+    assert record["depth_range_m"]["head"] == [0.1, 1.5]
+    assert record["depth_range_m"]["left_wrist"] == [0.05, 5.0]
+    assert "station" not in record and len(record["station_sha256"]) == 64
+    assert before == batch.read_bytes()
+    assert not calls
+
+
 @pytest.mark.parametrize(
-    ("arm", "model", "turns"), [("right", "v2-s80", 40), ("dual", "base", 50)]
+    "override",
+    [
+        {"station": False},
+        {"can_ports": {"left": 12}},
+        {"jaw_axis_j6": [1, 0]},
+        {"no_confirm": True},
+        {"allow_motion": True},
+        {"inference": {"thinking": "false"}},
+        {"inference": {"topk": 4}},
+        {"perception": {"warmup_min_ratio": 0.9}},
+        {"motion": {"hover_clearances_m": [0.05, 0.08]}},
+        {"motion": {"max_placement_adjustment_m": 30}},
+    ],
+)
+def test_invalid_profile_rejected_before_capture(station, tmp_path, override):
+    config, calls, _, _ = station
+    profile = yaml.safe_load(config.read_text())
+    for key, value in override.items():
+        if isinstance(value, dict):
+            profile[key].update(value)
+        else:
+            profile[key] = value
+    config.write_text(yaml.safe_dump(profile))
+    output = tmp_path / "episode"
+    with pytest.raises(SystemExit) as exc:
+        run_real_arx.main(["--config", str(config), "--output-dir", str(output)])
+    assert exc.value.code == 2 and not output.exists() and not calls
+
+
+def test_capture_only_with_configured_model(station, tmp_path, monkeypatch):
+    config, calls, _, _ = station
+    profile = yaml.safe_load(config.read_text())
+    profile["inference"].update(
+        model_name="served", model_url="http://127.0.0.1:8000/v1"
+    )
+    config.write_text(yaml.safe_dump(profile))
+    monkeypatch.setattr(
+        run_real_arx,
+        "_build_sam3_client",
+        lambda url: pytest.fail("unexpected SAM3 call"),
+    )
+    monkeypatch.setattr(
+        run_real_franka,
+        "_call_vlm",
+        lambda *a, **kw: pytest.fail("unexpected model call"),
+    )
+    out = tmp_path / "capture"
+    args = ["--config", str(config), "--capture-only", "--output-dir", str(out)]
+    for flag in ("--confirm", "--no-confirm"):
+        with pytest.raises(SystemExit):
+            run_real_arx.main([*args, flag])
+    run_real_arx.main(args)
+    assert (out / "observation.json").is_file()
+    assert (
+        json.loads((out / "experiment.json").read_text())["inference"]["model_url"]
+        is None
+    )
+    assert not calls
+
+
+@pytest.mark.parametrize("override", [False, True])
+def test_served_model_from_yaml_or_cli(station, tmp_path, monkeypatch, override):
+    config, calls, _, _ = station
+    cfg = yaml.safe_load(config.read_text())
+    cfg["inference"].update(
+        {
+            "model_name": "station-vlm",
+            "model_url": "http://127.0.0.1:8000/v1",
+            "sam3_endpoint": "http://127.0.0.1:9000",
+            "max_tokens": 4096,
+        }
+    )
+    config.write_text(yaml.safe_dump(cfg))
+    output = tmp_path / "episode"
+    args = ["--config", str(config), "--observe-only", "--output-dir", str(output)]
+    if override:
+        args.extend(
+            [
+                "--model-name",
+                "custom-vlm",
+                "--model-url",
+                "http://127.0.0.1:8001/v1",
+                "--sam3-endpoint",
+                "http://127.0.0.1:9001",
+            ]
+        )
+    requests = []
+    endpoints = []
+
+    def response(client, **kwargs):
+        requests.append(kwargs)
+        return {
+            "choices": [
+                {
+                    "message": {"role": "assistant", "content": ""},
+                    "finish_reason": "length",
+                }
+            ]
+        }
+
+    monkeypatch.setattr(run_real_franka, "_call_vlm", response)
+    monkeypatch.setattr(run_real_arx, "_build_sam3_client", endpoints.append)
+    run_real_arx.main(args)
+    expected = "custom-vlm" if override else "station-vlm"
+    assert endpoints == [
+        "http://127.0.0.1:9001" if override else "http://127.0.0.1:9000"
+    ]
+    assert requests[0]["model_name"] == expected
+    assert requests[0]["model_url"] == (
+        "http://127.0.0.1:8001/v1" if override else "http://127.0.0.1:8000/v1"
+    )
+    assert requests[0]["max_tokens"] == 4096
+    assert json.loads((output / "outcome.json").read_text())["model_name"] == expected
+    assert not calls
+
+
+@pytest.mark.parametrize(
+    "inference",
+    [
+        {"model_url": "http://127.0.0.1:8001/v1"},
+        {"model_url": "http://127.0.0.1:8001/v1", "model_name": "  "},
+        {"model_url": "http://example.org/v1", "model_name": "custom-vlm"},
+        {"sam3_endpoint": "http://example.org"},
+    ],
+)
+def test_invalid_inference_stops_before_capture(station, tmp_path, inference):
+    config, calls, _, _ = station
+    profile = yaml.safe_load(config.read_text())
+    profile["inference"].update(inference)
+    config.write_text(yaml.safe_dump(profile))
+    output = tmp_path / "episode"
+    with pytest.raises(SystemExit) as error:
+        run_real_arx.main(["--config", str(config), "--output-dir", str(output)])
+    assert error.value.code == 2 and not output.exists() and not calls
+
+
+@pytest.mark.parametrize(
+    ("arm", "model", "turns"), [("right", "trial-a", 40), ("dual", "trial-b", 50)]
 )
 @pytest.mark.parametrize("confirm", [False, True])
 def test_v2_episode_and_operator_verdict(
@@ -252,10 +480,10 @@ def test_v2_episode_and_operator_verdict(
             str(config),
             "--arm",
             arm,
-            "--model",
+            "--model-name",
             model,
             "--model-url",
-            "http://127.0.0.1:30122/v1",
+            "http://127.0.0.1:8001/v1",
             "--confirm" if confirm else "--observe-only",
             "--output-dir",
             str(tmp_path / "run"),
@@ -263,10 +491,24 @@ def test_v2_episode_and_operator_verdict(
     )
     outcome = json.loads((tmp_path / "run/outcome.json").read_text())
     assert (tmp_path / "run/conversation.json").is_file()
+    assert outcome["model_name"] == model
     rollout = outcome["rollout_config"]
     assert rollout["max_turns"] == turns
+    assert rollout["max_actions_per_call"] == 4
     assert rollout["max_parallel_read_calls"] == 8
+    assert rollout["max_output_retries"] == 1
+    assert rollout["thinking"] is True
     assert rollout["max_tokens"] == 8192
+    assert rollout["compaction"] == {
+        "strategy": "dynamic",
+        "max_messages": None,
+        "context_window": 65536,
+        "max_tokens": 48000,
+        "keep_messages": 10,
+        "keep_recent_images": 4,
+        "keep_recent_thinking": 4,
+        "preserve_opening_images": True,
+    }
     assert rollout["sampling"] == {
         "temperature": 1.0,
         "top_p": 0.95,
@@ -718,7 +960,7 @@ def test_camera_depth_is_in_metres_and_masked_by_source(station):
 def test_bad_depth_range_rejected_offline(station, bad):
     config, calls, _, _ = station
     settings = yaml.safe_load(config.read_text())
-    settings["depth_range_m"] = bad
+    settings["depth_range_m"].update(bad)
     config.write_text(yaml.safe_dump(settings))
     with pytest.raises(ValueError, match="Expected"):
         run_real_arx.main(["--config", str(config), "--check"])
@@ -810,7 +1052,18 @@ def test_mask_quality_is_visible_in_single_and_batched_measurements(
 @pytest.mark.parametrize("arm", ["right", "dual"])
 @pytest.mark.parametrize(
     "case",
-    ["last", "first", "stale", "loaded", "edge", "wrong_xy", "tilted", "low", "non_ik"],
+    [
+        "last",
+        "first",
+        "custom",
+        "stale",
+        "loaded",
+        "edge",
+        "wrong_xy",
+        "tilted",
+        "low",
+        "non_ik",
+    ],
 )
 def test_hover_preview_never_dispatches_or_changes_request(
     station, monkeypatch, arm, case
@@ -818,6 +1071,11 @@ def test_hover_preview_never_dispatches_or_changes_request(
     from scipy.spatial.transform import Rotation
 
     config, calls, views, poses = station
+    if case == "custom":
+        profile = yaml.safe_load(config.read_text())
+        profile["motion"]["hover_clearances_m"] = [0.09]
+        profile["perception"]["segment_min_score"] = 0.4
+        config.write_text(yaml.safe_dump(profile))
     poses["right"]["state"]["gripper_position_rad"] = 2.5 if case == "loaded" else 5.0
     mask = np.zeros((48, 64), bool)
     mask[19:30, 27:38] = True
@@ -886,7 +1144,12 @@ def test_hover_preview_never_dispatches_or_changes_request(
             "joint_limit" if case == "non_ik" else "ik_rejected"
         )
         reason = result.data["results"][0]["reason"]
-        if case in {"last", "first"}:
+        if case == "custom":
+            np.testing.assert_allclose(
+                [p[2] for p in previews], [0, 0, -0.03, -0.03], atol=1e-7
+            )
+            assert tk._primitives._segment_min_score == 0.4
+        elif case in {"last", "first"}:
             zs = (
                 [0, 0, -0.05, -0.05, -0.06, -0.06, -0.07, -0.07]
                 if case == "last"
@@ -1953,7 +2216,7 @@ def test_return_uses_this_arms_initial_pose_in_one_move(station, monkeypatch, ca
         "no_prior",
     ],
 )
-def test_partial_support_requires_independent_depth(case):
+def test_partial_support_requires_independent_depth(station, case):
     from robots.rl.envs.real_arx import RealArxRLPrimitives
     from robots.rl.perception import CameraCapture
 
@@ -1973,7 +2236,9 @@ def test_partial_support_requires_independent_depth(case):
     if case == "two_heights":
         current[x > 0, 2] += 0.015
     reference = None if case == "no_prior" else CameraCapture(None, None, prior)
-    estimate = RealArxRLPrimitives._support_height(current, np.zeros(2), reference)
+    with closing(ArxStation(station[0], "right", "test")) as env:
+        prim = RealArxRLPrimitives(env=env, check_cancelled=lambda: None)
+        estimate = prim._support_height(current, np.zeros(2), reference)
     if case == "aligned":
         assert estimate == pytest.approx(0.00594)
     else:

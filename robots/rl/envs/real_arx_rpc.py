@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -23,11 +24,11 @@ from typing import Any
 from urllib.parse import urlsplit
 
 import numpy as np
-import yaml
 from scipy.spatial.transform import Rotation
 
 from robots.arx5.env_client import Arx5EnvClient
 from robots.arx5.observation import ArxConfig, PoseError, SnapshotClient, pose_matrix
+from robots.rl.envs.real_arx_config import ArxEvaluation
 from robots.rl.envs.real_franka_common import normalize_realsense_depth_m
 from robots.rl.geometry import Coordinates, grasp_axes
 from rpent.utils.logging import get_logger
@@ -38,8 +39,7 @@ logger = get_logger("real_arx")
 CONTACT_DRIFT_RAD = 0.20
 
 
-def _depth_ranges(settings: dict, cfg: ArxConfig) -> dict[str, tuple[float, float]]:
-    ranges = settings.get("depth_range_m", {})
+def _depth_ranges(ranges: dict, cfg: ArxConfig) -> dict[str, tuple[float, float]]:
     if not isinstance(ranges, dict) or ranges.keys() - cfg.cameras.keys():
         raise ValueError(f"Expected camera names in depth_range_m, got {ranges!r}")
     result = {}
@@ -69,12 +69,23 @@ class ArxStation:
     """Translate a calibrated dual X5 station into one or two active arms."""
 
     def __init__(
-        self, config: Path, arm: str, task: str, *, allow_motion: bool = False
+        self,
+        config: Path | ArxEvaluation,
+        arm: str | None = None,
+        task: str | None = None,
+        *,
+        allow_motion: bool = False,
     ):
-        settings = yaml.safe_load(config.read_text())
-        cfg = ArxConfig.load(config.parent / settings["station"])
-        self.task = task
-        self.depth_ranges = _depth_ranges(settings, cfg)
+        settings = (
+            config if isinstance(config, ArxEvaluation) else ArxEvaluation.load(config)
+        )
+        cfg = ArxConfig.load(Path(settings.station))
+        self.station_sha256 = hashlib.sha256(cfg.model_dump_json().encode()).hexdigest()
+        arm = settings.arm if arm is None else arm
+        self.task = settings.task if task is None else task
+        self.perception = settings.perception
+        self.motion = settings.motion
+        self.depth_ranges = _depth_ranges(settings.depth_range_m, cfg)
         self._warmed_up = False
         self._release_tokens: dict[str, str] = {}
         self._contacts: dict[str, _Contact] = {}
@@ -92,11 +103,9 @@ class ArxStation:
             raise ValueError(
                 "Expected J6 to grasp TCP offset in metres along positive X"
             )
-        self.axes = grasp_axes(np.asarray(settings["jaw_axis_j6"]), self.offset)
-        self.parallel_jaw_symmetry = settings.get("parallel_jaw_symmetry", True)
-        if not isinstance(self.parallel_jaw_symmetry, bool):
-            raise ValueError("parallel_jaw_symmetry must be a boolean")
-        self.can_ports = settings["can_ports"]
+        self.axes = grasp_axes(np.asarray(settings.jaw_axis_j6), self.offset)
+        self.parallel_jaw_symmetry = settings.parallel_jaw_symmetry
+        self.can_ports = settings.can_ports
         if (
             set(self.can_ports) != set(self.bases)
             or len(set(self.can_ports.values())) != 2
@@ -218,7 +227,8 @@ class ArxStation:
     def capture(self) -> dict:
         """Read synchronized RGB-D and measured J6 feedback from the right service."""
         after_s = self.after_s
-        for attempt in range(1, 5):
+        policy = self.perception
+        for attempt in range(1, policy.warmup_attempts + 1):
             sample = self.snapshots.capture(after_s=after_s)
             for side in self.bases:
                 self._validate(side, sample.poses[side])
@@ -249,15 +259,18 @@ class ArxStation:
             logger.info(
                 "ARX5 initial depth valid ratios (attempt %s) %s", attempt, ratios
             )
-            if min(ratios.values()) >= 0.15 or attempt == 4:
-                if min(ratios.values()) < 0.05:
+            if (
+                min(ratios.values()) >= policy.warmup_target_ratio
+                or attempt == policy.warmup_attempts
+            ):
+                if min(ratios.values()) < policy.warmup_min_ratio:
                     raise RuntimeError(
-                        f"Expected at least 5% valid initial depth per camera, got {ratios}"
+                        f"Expected at least {policy.warmup_min_ratio:g} fraction of valid initial depth per camera, got {ratios}"
                     )
                 self._warmed_up = True
                 return frames
             after_s = time.monotonic()
-            time.sleep(0.35)
+            time.sleep(policy.warmup_delay_s)
 
     def _motion_token(self, side: str, reading: dict) -> str:
         if not self.allow_motion or side not in self.active:

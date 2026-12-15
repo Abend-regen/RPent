@@ -69,6 +69,8 @@ class RealArxRLPrimitives(RecordedPerception):
     ):
         self.cameras = tuple(env.views)
         self.coordinates = env.coordinates
+        self.perception = env.perception
+        self.motion = env.motion
         self._confirm_move_fn = confirm_move_fn
         self._done = False
         self._hover: dict[str, _Hover] = {}
@@ -81,6 +83,7 @@ class RealArxRLPrimitives(RecordedPerception):
             check_cancelled=check_cancelled,
             record_artifacts=record_artifacts,
             sim2real={"enabled": False},
+            segment_min_score=self.perception.segment_min_score,
         )
         self._save_artifact("coordinates.json", self.coordinates.metadata(), None)
 
@@ -96,7 +99,7 @@ class RealArxRLPrimitives(RecordedPerception):
         depths = cap.depth_m[mask.astype(bool, copy=False)]
         ratio = float(np.mean(np.isfinite(depths) & (depths > 0)))
         info = {"mask_edges": touched, "depth_valid_ratio": round(ratio, 4)}
-        if touched or ratio < 0.5:
+        if touched or ratio < self.perception.min_mask_depth_ratio:
             info["geometry_warning"] = "Partial view or sparse depth."
         return info
 
@@ -106,7 +109,11 @@ class RealArxRLPrimitives(RecordedPerception):
         points, center = super()._surface_sample(samples, z_range_m)
         table_z = self.coordinates.table_height_m
         # A raised rim alone can pull the top-surface estimate away from a plate's center.
-        if center is not None and table_z is not None and center[2] - table_z >= 0.020:
+        if (
+            center is not None
+            and table_z is not None
+            and center[2] - table_z >= self.perception.top_center_min_height_m
+        ):
             center = debiased_tabletop_object_center(points, table_z_m=table_z)
         return points, center
 
@@ -119,7 +126,8 @@ class RealArxRLPrimitives(RecordedPerception):
             z_range_m is not None
             or center is None
             or table_z is None
-            or not 0 <= center[2] - table_z < 0.020
+            or not self.perception.circular_rim
+            or not 0 <= center[2] - table_z < self.perception.top_center_min_height_m
             or len(points) < 100
         ):
             return points, center
@@ -139,7 +147,9 @@ class RealArxRLPrimitives(RecordedPerception):
         fit = fit_circle(
             rim,
             FitOptions(
-                min_circle_coverage_deg=115, min_inlier_ratio=0.75, ransac_iterations=96
+                min_circle_coverage_deg=self.perception.rim_min_arc_deg,
+                min_inlier_ratio=self.perception.rim_min_inlier_ratio,
+                ransac_iterations=96,
             ),
         )
         if not fit.accepted:
@@ -154,7 +164,7 @@ class RealArxRLPrimitives(RecordedPerception):
             & (np.abs(points[:, 2] - center[2]) < 0.005)
         ]
         if (
-            radius < 0.04
+            radius < self.perception.rim_min_radius_m
             or len(bed) < 40
             or np.percentile(distance, 95) > radius + 0.006
         ):
@@ -283,6 +293,7 @@ class RealArxRLPrimitives(RecordedPerception):
             if params["mode"] == "close" and result["status"] == "stationary_contact":
                 feedback = result["feedback"]
                 grasp, tool = self.env.tcp_pose(side, pose_matrix(feedback))
+                # Tightening placement tolerance must not bypass grasp tracking.
                 if tool[2, 2] <= -np.cos(np.deg2rad(8)):
                     self._grasps[side] = (grasp, feedback["gripper_position_rad"])
         if result["status"] == "stationary_contact":
@@ -295,13 +306,13 @@ class RealArxRLPrimitives(RecordedPerception):
             data["error"] = result["status"]
         return ToolResult(data=data)
 
-    @classmethod
     def _support_height(
-        cls, world: np.ndarray, xy: np.ndarray, reference: CameraCapture | None = None
+        self, world: np.ndarray, xy: np.ndarray, reference: CameraCapture | None = None
     ) -> float | None:
         # Sample the local bed, excluding the gripper and its payload overhead.
         nearby = world[
-            (world[..., 0] - xy[0]) ** 2 + (world[..., 1] - xy[1]) ** 2 <= 0.020**2
+            (world[..., 0] - xy[0]) ** 2 + (world[..., 1] - xy[1]) ** 2
+            <= self.motion.support_radius_m**2
         ]
         bed = nearby[(nearby[:, 2] >= -0.010) & (nearby[:, 2] <= 0.035)]
         if len(bed) < 40 or len(bed) < 0.4 * len(nearby):
@@ -324,8 +335,8 @@ class RealArxRLPrimitives(RecordedPerception):
                 reference.world is None and reference.depth_m is None
             ):
                 return None
-            prior = cls._support_height(reference.materialize_world(), xy)
-            if prior is None or abs(prior - mid) > 0.004:
+            prior = self._support_height(reference.materialize_world(), xy)
+            if prior is None or abs(prior - mid) > self.motion.support_agreement_m:
                 return None
         return float(mid)
 
@@ -350,20 +361,27 @@ class RealArxRLPrimitives(RecordedPerception):
             origin = self.coordinates.world_position(center)
             if np.linalg.norm(origin[:2] - xy) > 0.008:
                 continue
-            # Stay inside the usual 20 mm footprint. Require a fully supported
+            # Stay inside the configured footprint. Require a fully supported
             # patch in each frame, even when the target itself is just off screen.
-            prior = samples[np.linalg.norm(samples[:, :2] - xy, axis=1) <= 0.020]
+            prior = samples[
+                np.linalg.norm(samples[:, :2] - xy, axis=1)
+                <= self.motion.support_radius_m
+            ]
             if len(prior) < 40:
                 continue
             patch = np.median(prior[:, :2], axis=0)
             old = self._support_height(prior, patch)
-            if old is None or abs(old - origin[2]) > 0.004:
+            if old is None or abs(old - origin[2]) > self.motion.support_agreement_m:
                 continue
             current = world[
-                (world[..., 0] - xy[0]) ** 2 + (world[..., 1] - xy[1]) ** 2 <= 0.020**2
+                (world[..., 0] - xy[0]) ** 2 + (world[..., 1] - xy[1]) ** 2
+                <= self.motion.support_radius_m**2
             ]
             height = self._support_height(current, patch)
-            if height is not None and abs(height - old) <= 0.004:
+            if (
+                height is not None
+                and abs(height - old) <= self.motion.support_agreement_m
+            ):
                 return height
         return None
 
@@ -387,8 +405,9 @@ class RealArxRLPrimitives(RecordedPerception):
             and reading["gripper_closed_rad"] + 0.10
             < measured
             < reading["gripper_open_rad"] - 0.10
-            and rotation[2, 2] <= -np.cos(np.deg2rad(8))
-            and np.linalg.norm(target[:2] - current[:2]) <= 0.015
+            and rotation[2, 2] <= -np.cos(np.deg2rad(self.motion.placement_tilt_deg))
+            and np.linalg.norm(target[:2] - current[:2])
+            <= self.motion.placement_xy_tolerance_m
             and self._steps
             and self.latest_snapshot.state["env_steps"] == self.env_steps
         ):
@@ -419,8 +438,8 @@ class RealArxRLPrimitives(RecordedPerception):
                 destination,
             )
             return None
-        # Preserve the inferred TCP-to-bottom distance and leave 4 mm for release.
-        floor = grasp[2] - source + destination + 0.004
+        # Preserve the inferred TCP-to-bottom distance and leave clearance for release.
+        floor = grasp[2] - source + destination + self.motion.release_clearance_m
         logger.info(
             "ARX5 %s placement check in table frame: grasp_z_m=%.4f source_m=%.4f "
             "destination_m=%.4f requested_z_m=%.4f minimum_z_m=%.4f",
@@ -431,7 +450,10 @@ class RealArxRLPrimitives(RecordedPerception):
             target[2],
             floor,
         )
-        if not (floor < current[2] and floor - target[2] <= 0.030):
+        if not (
+            floor < current[2]
+            and floor - target[2] <= self.motion.max_placement_adjustment_m
+        ):
             return None
         return max(float(target[2]), float(floor))
 
@@ -495,9 +517,13 @@ class RealArxRLPrimitives(RecordedPerception):
         distance = np.linalg.norm(target - origin)
         # Only use the outer neighborhood as an alternative for an unreachable
         # translation. Do not rotate on small adjustments or while leaving home.
-        if distance > 0.080 or np.linalg.norm(current - origin) < distance + 0.020:
+        if (
+            distance > self.motion.return_retry_radius_m
+            or np.linalg.norm(current - origin)
+            < distance + self.motion.return_min_progress_m
+        ):
             return None
-        return tool, distance <= 0.040
+        return tool, distance <= self.motion.return_radius_m
 
     def _preview_lower_hover(
         self,
@@ -510,7 +536,7 @@ class RealArxRLPrimitives(RecordedPerception):
         top = self._matched_top(xyz)
         if top is None or top <= self.coordinates.table_height_m:
             return ""
-        for clearance in (0.07, 0.06, 0.05):
+        for clearance in self.motion.hover_clearances_m:
             z = round(top + clearance, 4)
             if z >= xyz[2]:
                 continue
@@ -606,9 +632,9 @@ class RealArxRLPrimitives(RecordedPerception):
             and open_jaws
             and xyz is not None
             and orientation_rpy is None
-            and np.linalg.norm(hover.xyz[:2] - xyz[:2]) <= 0.008
+            and np.linalg.norm(hover.xyz[:2] - xyz[:2]) <= self.motion.hover_match_m
         ):
-            if abs(hover.xyz[2] - xyz[2]) <= 0.008:
+            if abs(hover.xyz[2] - xyz[2]) <= self.motion.hover_match_m:
                 # Retry the selected hover as a complete pose. Always preview the
                 # new path and retain the requested coordinates and confirmation.
                 rotation = hover.tool

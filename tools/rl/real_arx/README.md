@@ -53,20 +53,23 @@ Run one line per terminal, in order. Match the ports and CAN interfaces to your 
 ```bash
 arx_edge robots.arx5.env_server --arm left --can-port can1 --port 55283 --lock-dir "$RIG/locks"
 arx_edge robots.arx5.env_server --arm right --can-port can3 --port 59295 --lock-dir "$RIG/locks" --station-config "$RIG/station.yaml"
-arx_eval --arm right --observe-only
+arx_eval --arm right --capture-only
 ```
 
-Without a model URL, the evaluator saves one observation after any initial depth retries. Inspect the images and `observation.json` under `$RIG/runs`. Verify back-projection at known points, table height, jaw direction and home positions. The origin is the active mount or the midpoint of the mounts. Axes align with the table. Model positions use centimetres and controller positions use metres.
+`--capture-only` saves one observation without calling the model or SAM3. The evaluator retries if the initial depth data is insufficient. Inspect the images and `observation.json` under `$RIG/runs`. Verify back-projection at known points, table height, jaw direction and home positions. The origin is the active mount or the midpoint of the mounts. Axes align with the table. Model positions use centimetres and controller positions use metres.
 
 ## Run an episode
 
-Provide locally accessible SGLang and SAM3 endpoints as described in the model and SAM3 sections of the [Franka guide](../real_franka/README.md). The example stops before the first action. Select `--arm left|right|dual`. ARX5 inherits the unified V2 episode defaults from `run_toolkit_episode`: `max_parallel_read_calls=8`, `max_actions_per_call=4`, `max_output_retries=1`, `max_turns=40` (single arm) or `50` (dual arm), `temperature=1.0`, `top_p=0.95`, `top_k=20`, `seed=None`, `max_tokens=8192` for both `v2-s80` and `base`, and dynamic compaction (`48000 / 65536`, `keep_messages=10`, `keep_recent_images=4`, `keep_recent_thinking=4`, `preserve_opening_images=True`).
+Follow the [Franka setup](../real_franka/README.md) to start SGLang and SAM3. In `$RIG/eval.yaml`, set `arm`, `task`, `inference.model_url` and `inference.sam3_endpoint`. Set `inference.model_name` to the exact ID returned by `/v1/models`.
 
 ```bash
-arx_eval --arm right --model v2-s80 --model-url http://127.0.0.1:30122/v1 \
-  --sam3-endpoint http://127.0.0.1:44879 --observe-only \
-  --task "Pick up the red cube and place it onto the white plate."
+arx_eval --check
+arx_eval --observe-only
 ```
+
+`--check` prints the settings offline. With a model URL, `--observe-only` stops before the first action. Check the effective settings in `experiment.json`.
+
+For another batch, copy `eval.yaml` to `$RIG/eval-b.yaml`, edit the copy and run `arx_eval --config "$RIG/eval-b.yaml" --check`. Each file contains the full evaluation settings. The `station` path is relative to the selected file. Command-line flags override individual settings.
 
 After verifying the setup, restart each active service with `--enable-motion`. For joint home, also pass `--enable-joint-home`. Preview with `arx_edge robots.arx5.reset --config "$RIG/station.yaml" --arm right`. Check clearance before adding `--execute` to open the gripper and return home.
 

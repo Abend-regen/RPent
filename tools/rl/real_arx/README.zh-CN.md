@@ -51,20 +51,23 @@ arx_eval() {
 ```bash
 arx_edge robots.arx5.env_server --arm left --can-port can1 --port 55283 --lock-dir "$RIG/locks"
 arx_edge robots.arx5.env_server --arm right --can-port can3 --port 59295 --lock-dir "$RIG/locks" --station-config "$RIG/station.yaml"
-arx_eval --arm right --observe-only
+arx_eval --arm right --capture-only
 ```
 
-未提供模型地址时只保存一组观测。初始深度不足时会重采。查看 `$RIG/runs` 下的图像和 `observation.json`，用已知位置核验反投影、桌面高度、夹爪方向和回零位。单臂原点在活动臂基座，双臂原点在两基座中点，坐标轴沿桌面。模型用厘米，控制器用米。
+`--capture-only` 只保存一组观测，不调用模型或 SAM3。初始深度不足时会重采。查看 `$RIG/runs` 下的图像和 `observation.json`，用已知位置核验反投影、桌面高度、夹爪方向和回零位。单臂原点在活动臂基座，双臂原点在两基座中点，坐标轴沿桌面。模型用厘米，控制器用米。
 
 ## 评测
 
-正式评测另需本地可访问的 SGLang 和 SAM3 服务，参见 [Franka 评测指南](../real_franka/README.md) 的模型和 SAM3 部分。以下命令在首个动作前停止。选择 `--arm left|right|dual`。ARX5 直接复用 `run_toolkit_episode` 统一 V2 评测默认配置：`max_parallel_read_calls=8`、`max_actions_per_call=4`、`max_output_retries=1`、单臂 40 轮 / 双臂 50 轮、`temperature=1.0`、`top_p=0.95`、`top_k=20`、`seed=None`、`v2-s80` 与 `base` 均为每轮 `max_tokens=8192`，以及动态上下文压缩（`48000 / 65536`、`keep_messages=10`、`keep_recent_images=4`、`keep_recent_thinking=4`、`preserve_opening_images=True`）。
+按 [Franka 评测指南](../real_franka/README.md) 启动 SGLang 和 SAM3。在 `$RIG/eval.yaml` 中填写 `arm`、`task`、`inference.model_url` 和 `inference.sam3_endpoint`。将 `inference.model_name` 设为 `/v1/models` 返回的模型 ID。
 
 ```bash
-arx_eval --arm right --model v2-s80 --model-url http://127.0.0.1:30122/v1 \
-  --sam3-endpoint http://127.0.0.1:44879 --observe-only \
-  --task "Pick up the red cube and place it onto the white plate."
+arx_eval --check
+arx_eval --observe-only
 ```
+
+`--check` 离线打印配置。指定模型地址后，`--observe-only` 会在执行首个动作前停止。可在 `experiment.json` 中核对生效参数。
+
+换一批实验时，可将 `eval.yaml` 复制到 `$RIG/eval-b.yaml`，修改后运行 `arx_eval --config "$RIG/eval-b.yaml" --check`。每份文件都包含完整的评测配置。`station` 的相对路径以所选配置文件所在目录为准。命令行参数可覆盖对应的配置项。
 
 核验后，给参与实验的手臂服务加 `--enable-motion` 并重启。若要回零，同时加 `--enable-joint-home`。先用 `arx_edge robots.arx5.reset --config "$RIG/station.yaml" --arm right` 预览，核实路径后加 `--execute` 才会张开夹爪并回零。
 
