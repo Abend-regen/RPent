@@ -91,6 +91,7 @@ simulators:
       PRIVACY_CONSENT: "Y"
       OMP_NUM_THREADS: "2"
       RPENT_WORKER_READY_TIMEOUT_S: "600"
+      RPENT_EXECUTE_RPC_TIMEOUT_S: "600"
       VK_ICD_FILENAMES: /etc/vulkan/icd.d/nvidia_icd.json
       RPENT_ISAAC_KIT_ARGS: >-
         --/renderer/shadercache/driverDiskCache/sizeInMB=16000

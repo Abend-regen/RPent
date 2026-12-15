@@ -334,7 +334,14 @@ def test_stage3_sim2real_clean_mix_asymmetric_bias_and_no_wrist_halving():
 
 
 def test_worker_sim2real_seed_includes_robouniverse_case_and_group_fairness():
+    import asyncio
+    import json
+
+    import httpx
+
+    from robots.rl.pool.http_app import OpenRequest, _open_payload
     from robots.rl.pool.worker import _sim2real_seed_for_request
+    from robots.rl.protocol.sim_client import SimPoolClient
 
     task_a = {"task_name": "franka:pick", "case": "case_0001"}
     task_b = {"task_name": "franka:pick", "case": "case_0002"}
@@ -346,14 +353,68 @@ def test_worker_sim2real_seed_includes_robouniverse_case_and_group_fairness():
     assert _sim2real_seed_for_request("robouniverse", task_a) != _sim2real_seed_for_request(
         "robouniverse", task_b
     )
-    # Optional per-epoch group seed refreshes bias while keeping group fairness.
-    s_ep1 = _sim2real_seed_for_request(
-        "robouniverse", task_a, {"sim2real_group_seed": 1}
+    # Same group_seed -> identical bias; distinct group_seed -> fresh bias across resamples.
+    s_ep1_a = _sim2real_seed_for_request(
+        "robouniverse", task_a, {"sim2real_group_seed": 42}
+    )
+    s_ep1_b = _sim2real_seed_for_request(
+        "robouniverse", dict(task_a), {"sim2real_group_seed": 42}
     )
     s_ep2 = _sim2real_seed_for_request(
-        "robouniverse", task_a, {"sim2real_group_seed": 2}
+        "robouniverse", task_a, {"sim2real_group_seed": 43}
     )
-    assert s_ep1 != s_ep2
+    assert s_ep1_a == s_ep1_b
+    assert s_ep1_a != s_ep2
+
+    # Distinct LIBERO-PRO variants (libero_type) on the same suite/task/seed MUST diverge.
+    libero_base = {
+        "suite": "libero_spatial",
+        "task_name": "pick_up_the_black_bowl",
+        "libero_type": "base",
+        "seed": 0,
+    }
+    libero_pro = {**libero_base, "libero_type": "pro"}
+    libero_swap = {**libero_base, "libero_type": "swap"}
+    assert _sim2real_seed_for_request("libero", libero_base, {"sim2real_group_seed": 7}) != (
+        _sim2real_seed_for_request("libero", libero_pro, {"sim2real_group_seed": 7})
+    )
+    assert _sim2real_seed_for_request("libero", libero_pro, {"sim2real_group_seed": 7}) != (
+        _sim2real_seed_for_request("libero", libero_swap, {"sim2real_group_seed": 7})
+    )
+
+    # OpenRequest preserves sim2real_group_seed (int / str / None) through _open_payload.
+    req_default = OpenRequest(task=task_a)
+    assert req_default.sim2real_group_seed is None
+    req_int = OpenRequest(task=task_a, sim2real_group_seed=123)
+    assert _open_payload(req_int, "robouniverse")["sim2real_group_seed"] == 123
+    req_str = OpenRequest(task=libero_pro, sim2real_group_seed="grp-99")
+    assert _open_payload(req_str, "libero")["sim2real_group_seed"] == "grp-99"
+
+    # SimPoolClient.open_session forwards sim2real_group_seed only when non-None.
+    captured_payloads: list[dict] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        captured_payloads.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(200, json={"session_id": "sid-ok", "images_b64": []})
+
+    async def _run_client():
+        transport = httpx.MockTransport(_handler)
+        async with httpx.AsyncClient(transport=transport) as http:
+            client = SimPoolClient(http)
+            await client.open_session(
+                "http://sim.local:28561",
+                libero_pro,
+                sim2real_group_seed=901,
+            )
+            await client.open_session(
+                "http://sim.local:28561",
+                libero_pro,
+            )
+
+    asyncio.run(_run_client())
+    assert len(captured_payloads) == 2
+    assert captured_payloads[0]["sim2real_group_seed"] == 901
+    assert "sim2real_group_seed" not in captured_payloads[1]
 
 
 def test_toolkit_sim2real_tcp_residual_and_gripper_delay_hooks(monkeypatch):

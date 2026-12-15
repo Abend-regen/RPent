@@ -120,6 +120,7 @@ def _sim2real_seed_for_request(
         "task": task.get("task_name", task.get("task")),
         "case": task.get("case"),
         "suite": task.get("suite"),
+        "libero_type": task.get("libero_type"),
         "layout": task.get("layout"),
         "seed": task.get("seed", task.get("init_state_id", 0)),
     }

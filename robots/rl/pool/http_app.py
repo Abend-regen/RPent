@@ -50,6 +50,7 @@ class OpenRequest(BaseModel):
     record_artifacts: bool = False
     output_dir: str | None = None
     sim2real: dict[str, Any] | None = None
+    sim2real_group_seed: int | str | None = None
 
 
 def _open_payload(req: OpenRequest, environment: str) -> dict[str, Any]:
