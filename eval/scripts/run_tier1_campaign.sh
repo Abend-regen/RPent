@@ -5,11 +5,12 @@
 #
 # Required env vars (or pass overrides):
 #   BASE_MODEL=/path/to/Qwen3.8-27B
-#   STAGE1_MODEL=/path/to/global_step_80/actor/hf_checkpoint
+#   RL_MODEL=/path/to/checkpoint/actor/hf_checkpoint   (alias: STAGE1_MODEL)
 # Optional env vars:
-#   RPENT_EVAL_WORKTREE   (default: repo root containing this script)
+#   RL_MODEL_TAG           (default: stage1_step70)
+#   RPENT_EVAL_WORKTREE    (default: repo root containing this script)
 #   RPENT_EVAL_OUTPUT_ROOT (default: ./eval_runs)
-#   RPENT_SGLANG_PYTHON   (default: python3)
+#   RPENT_SGLANG_PYTHON    (default: python3)
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -18,7 +19,8 @@ OUT_ROOT="${RPENT_EVAL_OUTPUT_ROOT:-./eval_runs}"
 PY="${RPENT_SGLANG_PYTHON:-python3}"
 
 BASE_MODEL="${BASE_MODEL:?Set BASE_MODEL=/path/to/Qwen3.8-27B}"
-STAGE1_MODEL="${STAGE1_MODEL:?Set STAGE1_MODEL=/path/to/checkpoint/actor/hf_checkpoint}"
+RL_MODEL="${RL_MODEL:-${STAGE1_MODEL:?Set RL_MODEL (or STAGE1_MODEL)=/path/to/checkpoint/actor/hf_checkpoint}}"
+RL_MODEL_TAG="${RL_MODEL_TAG:-stage1_step70}"
 
 echo "[$(date '+%Y-%m-%d %H:%M:%S')] === Campaign Round 1/2: qwen3.8_27b_base ==="
 "$PY" -u "$WORKTREE/eval/scripts/run_tier1_eval.py" \
@@ -28,23 +30,23 @@ echo "[$(date '+%Y-%m-%d %H:%M:%S')] === Campaign Round 1/2: qwen3.8_27b_base ==
   --output-root "$OUT_ROOT" \
   "$@"
 
-echo "[$(date '+%Y-%m-%d %H:%M:%S')] === Campaign Round 2/2: stage1_step80 ==="
+echo "[$(date '+%Y-%m-%d %H:%M:%S')] === Campaign Round 2/2: ${RL_MODEL_TAG} ==="
 "$PY" -u "$WORKTREE/eval/scripts/run_tier1_eval.py" \
-  --model-tag stage1_step80 \
-  --model-path "$STAGE1_MODEL" \
+  --model-tag "$RL_MODEL_TAG" \
+  --model-path "$RL_MODEL" \
   --tokenizer "$BASE_MODEL" \
   --draft-model-path "$BASE_MODEL" \
   --restart-sglang \
   --output-root "$OUT_ROOT" \
   "$@"
 
-echo "[$(date '+%Y-%m-%d %H:%M:%S')] === Generating Final Base vs Stage 1 Comparison ==="
+echo "[$(date '+%Y-%m-%d %H:%M:%S')] === Generating Final Base vs ${RL_MODEL_TAG} Comparison ==="
 "$PY" -u "$WORKTREE/eval/scripts/summarize_eval.py" \
   --runs \
     "qwen3.8_27b_base=$OUT_ROOT/qwen3.8_27b_base" \
-    "stage1_step80=$OUT_ROOT/stage1_step80" \
+    "${RL_MODEL_TAG}=$OUT_ROOT/${RL_MODEL_TAG}" \
   --tokenizer "$BASE_MODEL" \
-  --out-json "$OUT_ROOT/tier1_base_vs_stage1_step80.json" \
-  --out-md "$OUT_ROOT/tier1_base_vs_stage1_step80.md"
+  --out-json "$OUT_ROOT/tier1_base_vs_${RL_MODEL_TAG}.json" \
+  --out-md "$OUT_ROOT/tier1_base_vs_${RL_MODEL_TAG}.md"
 
 echo "[$(date '+%Y-%m-%d %H:%M:%S')] === Campaign Finished! ==="

@@ -51,6 +51,8 @@ def test_registry_default_max_turns_matches_online_rl() -> None:
         "maniskill": 40,
         "metaworld": 40,
         "real_franka": 40,
+        "real_arx": 40,
+        "real_dual_arx": 50,
     }
     for env_name, turns in expected.items():
         assert DEFAULT_MAX_TURNS[env_name] == turns
@@ -537,6 +539,10 @@ def test_eval_suite_v2_alignment_and_configs() -> None:
         (REPO_ROOT / "eval/configs/simpool_robolab.yaml").read_text(encoding="utf-8")
     )
     assert robolab_cfg["simulators"]["robolab"]["workers"] == 30
+    assert (
+        str(robolab_cfg["simulators"]["robolab"]["env"]["RPENT_EXECUTE_RPC_TIMEOUT_S"])
+        == "600"
+    )
 
     sgl_script = (REPO_ROOT / "eval/scripts/start_sglang_tp4.sh").read_text(
         encoding="utf-8"
@@ -595,3 +601,34 @@ def test_eval_suite_v2_alignment_and_configs() -> None:
     assert '"--keep-messages"' in tier1_src
     assert '"--keep-recent-images"' in tier1_src
     assert '"--keep-recent-thinking"' in tier1_src
+
+    # Verify eval and real-robot docs contain zero stale 6/2/2 references and stay aligned on 10/4/4
+    for rel_doc in (
+        "eval/README.md",
+        "eval/EXPERIMENTS.md",
+        "robots/rl/REAL_FRANKA_GUIDE.md",
+        "robots/rl/REAL_ARX_GUIDE.md",
+        "tools/rl/real_franka/README.md",
+        "tools/rl/real_arx/README.md",
+        "tools/rl/real_arx/README.zh-CN.md",
+    ):
+        txt = (REPO_ROOT / rel_doc).read_text(encoding="utf-8")
+        assert "keep_messages=6" not in txt, f"Stale keep_messages=6 in {rel_doc}"
+        assert "6/2/2" not in txt, f"Stale 6/2/2 in {rel_doc}"
+        assert "6 / 2 / 2" not in txt, f"Stale 6 / 2 / 2 in {rel_doc}"
+
+    # Verify committed Tier-1 benchmark JSONLs match manifest.json SHA-256 digests and counts
+    import hashlib
+
+    bench_dir = REPO_ROOT / "eval/benchmarks/tier1"
+    manifest = json.loads((bench_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["total_episodes"] == 1940
+    total_lines = 0
+    for env_key, info in manifest["benchmarks"].items():
+        p = bench_dir / info["file"]
+        assert p.is_file(), f"Missing Tier-1 benchmark file for {env_key}: {p}"
+        assert hashlib.sha256(p.read_bytes()).hexdigest() == info["sha256"]
+        n_lines = sum(1 for ln in p.read_text(encoding="utf-8").splitlines() if ln.strip())
+        assert n_lines == info["count"]
+        total_lines += n_lines
+    assert total_lines == 1940

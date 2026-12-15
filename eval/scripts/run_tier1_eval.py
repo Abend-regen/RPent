@@ -575,19 +575,19 @@ def main() -> None:
         "--keep-messages",
         type=int,
         default=10,
-        help="Dynamic compaction keep_messages forwarded to rollout.py (default: 10; pass 6 for legacy Stage 1 ckpts)",
+        help="Dynamic compaction keep_messages forwarded to rollout.py (default: 10)",
     )
     parser.add_argument(
         "--keep-recent-images",
         type=int,
         default=4,
-        help="Dynamic compaction keep_recent_images forwarded to rollout.py (default: 4; pass 2 for legacy Stage 1 ckpts)",
+        help="Dynamic compaction keep_recent_images forwarded to rollout.py (default: 4)",
     )
     parser.add_argument(
         "--keep-recent-thinking",
         type=int,
         default=4,
-        help="Dynamic compaction keep_recent_thinking forwarded to rollout.py (default: 4; pass 2 for legacy Stage 1 ckpts)",
+        help="Dynamic compaction keep_recent_thinking forwarded to rollout.py (default: 4)",
     )
     parser.add_argument("--keep-simpool", action="store_true", help="Do not tear down last SimPool on exit")
     args = parser.parse_args()

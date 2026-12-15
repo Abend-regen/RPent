@@ -25,7 +25,7 @@ bash tools/rl/real_franka/launch_sglang_tp4.sh \
   --model-name Qwen3.8-27B-V2-Stage1-Step80 \
   --gpus 4,5,6,7 --port 30122 --dist-port 31122
 
-# (Optional) Serve Qwen3.8-27B-Base on GPUs 0-3 (port 30100, 96k context for 16k/turn eval)
+# (Optional) Serve Qwen3.8-27B-Base on GPUs 0-3 (port 30100, 96k context)
 bash tools/rl/real_franka/launch_sglang_tp4.sh \
   --python /opt/venv/reason/bin/python \
   --model-path /path/to/Qwen3.8-27B \

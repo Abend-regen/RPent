@@ -2,45 +2,47 @@
 
 > Dedicated 8×H100 eval nodes using identical 4+4 GPU layout (GPUs `4..7`: SGLang `TP=4` BF16 + FA3 + fast image processor + NEXTN MTP + `NCCL_NVLS_ENABLE=0`; GPUs `0..3`: single-env strict-isolation SimPool).
 > Raw trajectories persisted under `$RPENT_EVAL_OUTPUT_ROOT/<model_tag>/<env_name>/` (excluded from git).
-> Benchmark suite: `eval/benchmarks/tier1/` (`1,940` episodes / model; `0` train overlap verified).
+> Benchmark suite: `eval/benchmarks/tier1/` (`1,940` scheduled / `1,939` valid episodes per model; `0` train overlap verified — see [`eval/README.md`](README.md) for exact task lists, seed selection rules, and reproduction commands).
 
 ---
 
-## v2 Official Evaluation Ledger (Unified Sim + Real + RL Protocol)
+## v2 Official Evaluation Ledger (Unified Sim + Real + RL Protocol · `10 / 4 / 4`)
 
-### Experiment Protocol (v2)
+### Experiment Protocol (v2 Unified)
 
-- **Engine**: `RPent` `rpent-harness-v2` (unified `robots/rl/sft/rollout.py`, `eval/scripts/run_tier1_eval.py`, and `tools/rl/run_real_franka.py`)
-- **Inference**: SGLang `0.5.22`, `TP=4`, BF16, `--attention-backend fa3 --mm-attention-backend fa3`, fast image processor (default), `mamba_full_memory_ratio=1.3`, `mamba_radix_cache_strategy=extra_buffer`, `--reasoning-parser qwen3 --tool-call-parser qwen3_coder`, `--enable-cache-report`
-- **Decoding & Context**: `temperature=1.0`, `top_p=0.95`, `top_k=20`, `seed=None`, `max_tokens=8192`, `context_window=65536`, `dynamic` compaction (`max_tokens=48000`, `keep_messages=6`, `keep_recent_images=2`, `keep_recent_thinking=2`, `preserve_opening_images=True`, exact Qwen3.8 tokenizer)
-- **Tools & Turn Budgets**: `max_actions_per_call=4`, `max_parallel_read_calls=8`, `max_output_retries=1`, `include_jaw_mm=true`; `max_turns`: `40` (`liberopro`, `robotwin`, `robolab`), `50` (`robouniverse`), `60` (`robodojo`)
-- **SimPool Tuning**: `robolab` tuned to `30` workers (`10w/GPU` on GPUs `0..2` pure Isaac + GPU `3` pure SAM3)
+- **Engine**: `RPent` `rpent-harness-v2` (unified `robots/rl/sft/rollout.py`, `eval/scripts/run_tier1_eval.py`, `tools/rl/run_real_franka.py`, and `tools/rl/run_real_arx.py`)
+- **Inference**: SGLang `0.5.22+`, `TP=4`, BF16, `--attention-backend fa3 --mm-attention-backend fa3`, fast image processor (default), `mamba_full_memory_ratio=1.3`, `mamba_radix_cache_strategy=extra_buffer`, `--reasoning-parser qwen3 --tool-call-parser qwen3_coder`, `--enable-cache-report`
+- **Decoding & Context**: `temperature=1.0`, `top_p=0.95`, `top_k=20`, `seed=None`, `thinking=True`, `max_tokens=8192`, `context_window=65536`, `dynamic` compaction (`compaction_max_tokens=48000`, **`keep_messages=10`**, **`keep_recent_images=4`**, **`keep_recent_thinking=4`**, `preserve_opening_images=True`, exact Qwen3.8 HF tokenizer)
+- **Tools & Turn Budgets**: `max_actions_per_call=4`, `max_parallel_read_calls=8`, `max_output_retries=1`, `include_jaw_mm=True`, relaxed `seen_views` on latest-step text-only `segment(prompt=..., camera=...)`; `max_turns`: `40` (`liberopro`, `robotwin`, `robolab`), `50` (`robouniverse`), `60` (`robodojo`)
+- **SimPool Isolation**: `robolab` (`30w`), `robodojo` (`27w`), and `robouniverse` (`42w`) run strictly on GPUs `[0, 1, 2]` pure Isaac Sim + GPU `[3]` pure SAM3
 
-### Run Registry (v2)
+### Run Registry (v2 Unified)
 
 | Model Tag | Checkpoint | MTP Mode | Status |
 |---|---|---|---|
-| `qwen3.8_27b_base` | `Qwen3.8-27B` Base | Native `NEXTN` (1-layer) | Pending (v2 clean start) |
-| `stage1_step80` | Stage 1 RL `global_step_80` (`actor/hf_checkpoint`) | `NEXTN` (Base draft model) | Pending (v2 clean start) |
+| `qwen3.8_27b_base` | `Qwen3.8-27B` Base | Native `NEXTN` (1-layer) | Scheduled (v2 unified `10/4/4`) |
+| `stage1_step70` | Stage 1 RL `global_step_70` (`actor/hf_checkpoint`) | `NEXTN` (Base draft model) | In progress (v2 unified `10/4/4`) |
+| `stage2_step130` | Stage 2 RL `global_step_130` (`actor/hf_checkpoint`) | `NEXTN` (Base draft model) | Planned |
+| `stage3_step150` | Stage 3 RL `global_step_150` (`actor/hf_checkpoint`) | `NEXTN` (Base draft model) | Planned |
 
-### Completed Cell Log (v2)
+### Completed Cell Log (v2 Unified)
 
-*(Appended as each `<model_tag> × <env>` cell reaches 100% completion under the v2 unified protocol.)*
+*(Appended via `eval/scripts/summarize_eval.py` as each `<model_tag> × <env>` cell reaches 100% completion under the v2 unified `10 / 4 / 4` protocol.)*
 
 ---
 
-## Archived (v1 — Legacy `keep=10/4/4`, `top_p=1.0`, `top_k=-1`, `robouniverse max_turns=40`, slow image processor)
+## Archived (v1 — Legacy `top_p=1.0`, `top_k=-1`, `robouniverse max_turns=40`, Slow Image Processor, Pre-Unified Prompts)
 
-> Archived for reference only. Replaced by the v2 unified protocol above to match online RL (`async_base.yaml`) and `Qwen3.8-27B/generation_config.json`.
+> Archived for reference only. Replaced by the v2 unified protocol above to match `Qwen3.8-27B/generation_config.json`, fast image processing, `robouniverse max_turns=50`, and updated multi-env prompts / relaxed latest-step `seen_views`.
 
 <details>
 <summary>Show Archived v1 Results (Base 5/5 + Stage 1 Step 80 2/5)</summary>
 
-### Archived v1 Protocol Differences vs v2
-- `top_p=1.0`, `top_k=-1` (vs v2 `top_p=0.95`, `top_k=20`)
-- Compaction `keep_messages=10`, `keep_recent_images=4`, `keep_recent_thinking=4` (vs v2 `6 / 2 / 2`)
-- `robouniverse` used `max_turns=40` (vs v2 `50`)
-- SGLang ran with `--disable-fast-image-processor` and without explicit `fa3` flags; `robolab` ran at `36` workers
+### Archived v1 Protocol Differences vs v2 Unified
+- Sampling: `top_p=1.0`, `top_k=-1` (vs v2 unified `top_p=0.95`, `top_k=20`)
+- Turn limit: `robouniverse` used `max_turns=40` (vs v2 unified `50`)
+- Serving & SimPool: SGLang ran with `--disable-fast-image-processor` and without explicit `fa3` flags; `robolab` ran at `36` workers (vs `30`)
+- Prompts & validation: Pre-dated relaxed latest-step text `segment` `seen_views`, on-demand `observe` guidance, and RoboTwin/RoboDojo 6-DoF guidance
 
 ### Archived v1 Headline Summary
 

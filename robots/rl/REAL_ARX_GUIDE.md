@@ -18,7 +18,7 @@ Both modes need two arm services, two SocketCAN interfaces and three RealSense R
 
 Both modes use table axes (+X forward, +Y left, +Z up). The policy commands the grasp tool centre point (TCP) in centimetres and roll, pitch and yaw in radians. Calibration and SDK positions use metres. The confirmation prompt shows the base-relative J6 command, so its XYZ differs from the policy's grasp target.
 
-ARX5 and Franka share the V2 episode loop. Use `view_env` on its own, up to eight parallel `segment` or `back_project` reads per turn, or up to four sequential actions in `execute_actions`. Both `v2-s80` and `base` have an 8192-token response budget. The operator judges success.
+ARX5 and Franka share the unified V2 episode loop (`run_toolkit_episode`): `view_env` on its own, up to eight parallel `segment` or `back_project` reads per turn (`max_parallel_read_calls=8`), or up to four sequential actions in `execute_actions` (`max_actions_per_call=4`), with `max_output_retries=1`. Both `v2-s80` and `base` inherit the unified V2 decoding defaults (`temperature=1.0`, `top_p=0.95`, `top_k=20`, `seed=None`, `thinking=True`, `max_tokens=8192`) and dynamic history compaction (`context_window=65536`, `compaction_max_tokens=48000`, `keep_messages=10`, `keep_recent_images=4`, `keep_recent_thinking=4`, `preserve_opening_images=True`). The operator judges success.
 
 ## 2. Prepare and start the services
 

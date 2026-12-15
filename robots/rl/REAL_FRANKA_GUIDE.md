@@ -1,6 +1,6 @@
 # Real Franka Panda / FR3 + Robotiq 2F-85 Zero-Shot RL Deployment Guide
 
-This guide covers deploying a multi-environment RL-trained RPent VLM policy (specifically `Qwen3.8-27B` V2 RL checkpoints such as `Qwen3.8-27B-V2-Stage1-Step80` and `Qwen3.8-27B-Base` under the **`rpent-harness-v2`** 3-tier concurrent read workflow) **zero-shot** onto physical single-arm (`real_franka`) or dual-arm (`real_dual_franka`) Franka Research 3 / Panda robots equipped with Robotiq 2F-85 (or Franka Hand) parallel-jaw grippers and Intel RealSense D435i RGB-D cameras.
+This guide covers deploying a multi-environment RL-trained RPent VLM policy (specifically `Qwen3.8-27B` V2 RL checkpoints across Stage 1 / Stage 2 / Stage 3 as well as `Qwen3.8-27B-Base` under the **`rpent-harness-v2`** 3-tier concurrent read workflow and unified `10 / 4 / 4` compaction protocol) **zero-shot** onto physical single-arm (`real_franka`) or dual-arm (`real_dual_franka`) Franka Research 3 / Panda robots equipped with Robotiq 2F-85 (or Franka Hand) parallel-jaw grippers and Intel RealSense D435i RGB-D cameras.
 
 > **Ready-to-use scripts**: Sanitized, parameterized wrappers for SGLang TP=4 serving, non-invasive Ray/SAM3 startup, RPC server lifecycle, safe gripper-first reset, health checks, and evaluation CLI live in [`tools/rl/real_franka/`](../../tools/rl/real_franka/README.md).
 
@@ -28,7 +28,7 @@ This guide covers deploying a multi-environment RL-trained RPent VLM policy (spe
 
 ### 2.1 Serve a V2 Checkpoint (or Base) via SGLang TP=4 (GPU Server)
 
-On an 80 GB A100/A800/H100 server, serve `Qwen3.8-27B-V2-Stage1-Step80` (and optionally `Qwen3.8-27B-Base`) at **TP=4** with **`--context-length 98304`** (96k ensures a full 48k compacted history + 8k–16k per-turn response never hits context-length rejection):
+On an 80 GB A100/A800/H100 server, serve a V2 RL checkpoint (and optionally `Qwen3.8-27B-Base`) at **TP=4** with **`--context-length 98304`** (96k ensures a full 48k compacted history + 8192-token per-turn response with headroom never hits context-length rejection):
 
 ```bash
 # GPUs 4-7 -> Port 30122: Qwen3.8-27B-V2-Stage1-Step80 (actor/hf_checkpoint)
