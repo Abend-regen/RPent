@@ -615,6 +615,23 @@ class RoboLabBackend(WorkerBackend):
         return init_state_id
 
 
+class RealArxBackend(WorkerBackend):
+    """Keep hardware out of simulator workers."""
+
+    def open_episode(
+        self,
+        host: Any,
+        task: dict[str, Any],
+        max_episode_steps: int,
+        *,
+        record_artifacts: bool = False,
+        output_dir: str | None = None,
+    ) -> Any:
+        raise RuntimeError(
+            "Use tools/rl/run_real_arx.py with an operator-owned ARX5 station"
+        )
+
+
 class RealFrankaBackend(WorkerBackend):
     """Hardware backend for single-arm real Franka + Robotiq 2F-85.
 
@@ -972,6 +989,31 @@ for _spec in (
         default_max_turns=50,
         finalize_on_exit=True,
         custom_system_prompt=False,
+    ),
+    EnvSpec(
+        name="real_arx",
+        cameras=("third_person", "wrist"),
+        default_image_size=512,
+        resize_policy="non_native",
+        action_kind="single_arm",
+        gpu_mode="cuda",
+        default_vram_policy_gb=(0.0, 0.0),
+        primitives_module="robots.rl.envs.real_arx",
+        primitives_cls_name="RealArxRLPrimitives",
+        backend_cls=RealArxBackend,
+    ),
+    EnvSpec(
+        name="real_dual_arx",
+        cameras=("overview", "left_wrist", "right_wrist"),
+        default_image_size=512,
+        resize_policy="non_native",
+        action_kind="dual_arm",
+        gpu_mode="cuda",
+        default_vram_policy_gb=(0.0, 0.0),
+        primitives_module="robots.rl.envs.real_arx",
+        primitives_cls_name="RealArxRLPrimitives",
+        default_max_turns=50,
+        backend_cls=RealArxBackend,
     ),
     EnvSpec(
         name="real_franka",

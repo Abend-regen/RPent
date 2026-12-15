@@ -41,8 +41,8 @@ if TYPE_CHECKING:
 # Robot packages live under ``<repo>/robots/``, which is not part of the installed
 # ``rpent`` distribution. Ensure the repo root is importable so ``robots.<name>``
 # resolves regardless of the process's current working directory.
-# Harness v2 simulator pools resolve their environments through a separate registry.
-_SERVICE_PACKAGES = frozenset({"rl"})
+# Hardware services and Harness V2 environments have their own entry points.
+_SERVICE_PACKAGES = frozenset({"arx5", "rl"})
 _REPO_ROOT = str(get_repo_root())
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)

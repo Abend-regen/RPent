@@ -277,7 +277,13 @@ class _DryRunMockFrankaEnv:
         del requested_key
         rgb = np.full((480, 640, 3), 120, dtype=np.uint8)
         depth = np.full((480, 640), 0.65, dtype=np.float32)
-        keys = ("third_person", "wrist_1", "base_0_rgb", "left_wrist_0_rgb", "right_wrist_0_rgb")
+        keys = (
+            "third_person",
+            "wrist_1",
+            "base_0_rgb",
+            "left_wrist_0_rgb",
+            "right_wrist_0_rgb",
+        )
         return (
             {k: rgb.copy() for k in keys},
             {k: depth.copy() for k in keys},
@@ -285,7 +291,13 @@ class _DryRunMockFrankaEnv:
 
     def get_camera_metadata(self) -> dict[str, dict[str, Any]]:
         meta = {"intrinsic_K": self._intrinsic.tolist(), "depth_scale": 1.0}
-        keys = ("third_person", "wrist_1", "base_0_rgb", "left_wrist_0_rgb", "right_wrist_0_rgb")
+        keys = (
+            "third_person",
+            "wrist_1",
+            "base_0_rgb",
+            "left_wrist_0_rgb",
+            "right_wrist_0_rgb",
+        )
         return {k: dict(meta) for k in keys}
 
     # ---- Dual-arm API ----
@@ -503,46 +515,6 @@ def run_real_episode(
 ) -> dict[str, Any]:
     cfg = resolve_rl_franka_config(cfg)
     inf = cfg.get("inference", {})
-    mode = str(cfg.get("mode", "single")).lower()
-    env_name = "real_dual_franka" if mode == "dual" else "real_franka"
-    raw_max_turns = (
-        max_turns_override if max_turns_override is not None else inf.get("max_turns")
-    )
-    max_turns = (
-        int(raw_max_turns) if raw_max_turns is not None else default_max_turns(env_name)
-    )
-    max_output_retries = int(inf.get("max_output_retries", 1))
-    max_parallel_read_calls = int(inf.get("max_parallel_read_calls", 8))
-    thinking_enabled = bool(inf.get("thinking", True))
-    temperature = float(inf.get("temperature", 1.0))
-    top_p = float(inf.get("top_p", 0.95))
-    top_k = int(inf.get("top_k", 20))
-    raw_seed = inf.get("seed", None)
-    seed: int | None = None if raw_seed is None else int(raw_seed)
-    provider_mode = str(inf.get("provider", "auto"))
-    resolved_provider = detect_provider(
-        provider_mode,  # type: ignore[arg-type]
-        model_name=str(inf.get("model_name", "")),
-        model_urls=[str(inf.get("model_url", ""))],
-        api_key=api_key,
-    )
-    max_response_tokens = int(inf.get("max_tokens", 8192))
-    context_window = int(inf.get("context_window", 65536))
-    compaction_max_tokens = int(inf.get("compaction_max_tokens", 48000))
-    keep_messages = int(inf.get("keep_messages", 10))
-    keep_recent_images = int(inf.get("keep_recent_images", 4))
-    keep_recent_thinking = int(inf.get("keep_recent_thinking", 4))
-    preserve_opening_images = bool(inf.get("preserve_opening_images", True))
-    compaction_cfg = CompactionConfig(
-        strategy="dynamic",
-        max_messages=None,
-        context_window=context_window,
-        max_tokens=compaction_max_tokens,
-        keep_messages=keep_messages,
-        keep_recent_images=keep_recent_images,
-        keep_recent_thinking=keep_recent_thinking,
-        preserve_opening_images=preserve_opening_images,
-    )
     if output_dir is not None:
         output_dir.mkdir(parents=True, exist_ok=True)
     init_output_dir(output_dir, file_log=(output_dir is not None))
@@ -554,71 +526,143 @@ def run_real_episode(
         confirm_override=confirm_override,
         output_dir=output_dir,
     )
-    hw_env = toolkit._primitives.env
-    sys_prompt, usr_msg = render_prompts(
-        toolkit.environment,
-        reasoning=toolkit.reasoning,
-        max_actions_per_call=toolkit.max_actions_per_call,
-        max_parallel_read_calls=max_parallel_read_calls,
-        include_jaw_mm=toolkit.include_jaw_mm,
-    )
-    tools = openai_tool_schemas(toolkit.list_tools())
-    init_obs = toolkit.initial_observation()
-    init_cameras = [str(item["camera"]) for item in init_obs.data.get("images", [])]
-    conv = EpisodeConversation(
-        system_prompt=sys_prompt,
-        user_message=usr_msg,
-        initial_observation_text=init_obs.to_text(),
-        tools=tools,
-        environment=toolkit.environment,
-        max_output_retries=max_output_retries,
-        max_parallel_read_calls=max_parallel_read_calls,
-        initial_images=list(init_obs.images),
-        initial_image_cameras=init_cameras,
-        compaction=compaction_cfg,
+    return run_toolkit_episode(
+        toolkit,
+        inf,
+        task=task,
+        observe_only=observe_only,
+        max_turns_override=max_turns_override,
+        output_dir=output_dir,
+        api_key=api_key,
     )
 
-    confirm_active = (
-        getattr(toolkit._primitives, "_confirm_move_fn", None) is not None
-    )
-    monitor = _OperatorMonitor(enabled=(not confirm_active and not observe_only))
-    monitor.start()
-    print(
-        f"[RealFranka] Started {toolkit.environment} | task={task!r} | "
-        f"max_turns={max_turns} | max_response_tokens={max_response_tokens} | "
-        f"sampling=(T={temperature}, top_p={top_p}, top_k={top_k}, seed={seed}) | "
-        f"confirm_before_move={confirm_active} | observe_only={observe_only}",
-        flush=True,
-    )
-    print(
-        f"[RealFranka] Initial state (cm): {json.dumps(init_obs.data.get('state'))}",
-        flush=True,
-    )
-    if not confirm_active and not observe_only:
-        print(
-            "[RealFranka] Operator controls: type 's' + Enter (success), "
-            "'f' + Enter (fail/stop), or Ctrl+C (abort).",
-            flush=True,
+
+def run_toolkit_episode(
+    toolkit: RLToolkit,
+    inf: dict[str, Any],
+    *,
+    task: str,
+    observe_only: bool = False,
+    max_turns_override: int | None = None,
+    output_dir: Path | None = None,
+    api_key: str | None = None,
+    close_env: bool = True,
+) -> dict[str, Any]:
+    """Run one episode and close the toolkit. Set close_env=False for a caller-owned backend."""
+    hw_env = toolkit._primitives.env
+    monitor = None
+    loop_ready = False
+    try:
+        env_name = toolkit.environment
+        label = "RealFranka" if "franka" in env_name else env_name
+        raw_max_turns = (
+            max_turns_override
+            if max_turns_override is not None
+            else inf.get("max_turns")
+        )
+        max_turns = (
+            int(raw_max_turns)
+            if raw_max_turns is not None
+            else default_max_turns(env_name)
+        )
+        max_output_retries = int(inf.get("max_output_retries", 1))
+        max_parallel_read_calls = int(inf.get("max_parallel_read_calls", 8))
+        thinking_enabled = bool(inf.get("thinking", True))
+        temperature = float(inf.get("temperature", 1.0))
+        top_p = float(inf.get("top_p", 0.95))
+        top_k = int(inf.get("top_k", 20))
+        raw_seed = inf.get("seed", None)
+        seed: int | None = None if raw_seed is None else int(raw_seed)
+        provider_mode = str(inf.get("provider", "auto"))
+        resolved_provider = detect_provider(
+            provider_mode,  # type: ignore[arg-type]
+            model_name=str(inf.get("model_name", "")),
+            model_urls=[str(inf.get("model_url", ""))],
+            api_key=api_key,
+        )
+        max_response_tokens = int(inf.get("max_tokens", 8192))
+        context_window = int(inf.get("context_window", 65536))
+        compaction_max_tokens = int(inf.get("compaction_max_tokens", 48000))
+        keep_messages = int(inf.get("keep_messages", 10))
+        keep_recent_images = int(inf.get("keep_recent_images", 4))
+        keep_recent_thinking = int(inf.get("keep_recent_thinking", 4))
+        preserve_opening_images = bool(inf.get("preserve_opening_images", True))
+        compaction_cfg = CompactionConfig(
+            strategy="dynamic",
+            max_messages=None,
+            context_window=context_window,
+            max_tokens=compaction_max_tokens,
+            keep_messages=keep_messages,
+            keep_recent_images=keep_recent_images,
+            keep_recent_thinking=keep_recent_thinking,
+            preserve_opening_images=preserve_opening_images,
+        )
+        sys_prompt, usr_msg = render_prompts(
+            toolkit.environment,
+            reasoning=toolkit.reasoning,
+            max_actions_per_call=toolkit.max_actions_per_call,
+            max_parallel_read_calls=max_parallel_read_calls,
+            include_jaw_mm=toolkit.include_jaw_mm,
+        )
+        tools = openai_tool_schemas(toolkit.list_tools())
+        init_obs = toolkit.initial_observation()
+        init_cameras = [str(item["camera"]) for item in init_obs.data.get("images", [])]
+        conv = EpisodeConversation(
+            system_prompt=sys_prompt,
+            user_message=usr_msg,
+            initial_observation_text=init_obs.to_text(),
+            tools=tools,
+            environment=toolkit.environment,
+            max_output_retries=max_output_retries,
+            max_parallel_read_calls=max_parallel_read_calls,
+            initial_images=list(init_obs.images),
+            initial_image_cameras=init_cameras,
+            compaction=compaction_cfg,
         )
 
-    started = time.perf_counter()
-    stop_reason = "observe_only" if (observe_only and max_turns <= 0) else "max_turns"
-    turns_run = 0
-    usage_totals = {
-        "prompt_tokens": 0,
-        "completion_tokens": 0,
-        "cached_tokens": 0,
-    }
-    last_turn_tokens: int | None = None
-    last_msg_count = len(conv.messages)
+        confirm_active = (
+            getattr(toolkit._primitives, "_confirm_move_fn", None) is not None
+        )
+        monitor = _OperatorMonitor(enabled=(not confirm_active and not observe_only))
+        monitor.start()
+        print(
+            f"[{label}] Started {toolkit.environment} | task={task!r} | "
+            f"max_turns={max_turns} | max_response_tokens={max_response_tokens} | "
+            f"sampling=(T={temperature}, top_p={top_p}, top_k={top_k}, seed={seed}) | "
+            f"confirm_before_move={confirm_active} | observe_only={observe_only}",
+            flush=True,
+        )
+        print(
+            f"[{label}] Initial state (cm): {json.dumps(init_obs.data.get('state'))}",
+            flush=True,
+        )
+        if not confirm_active and not observe_only:
+            print(
+                f"[{label}] Operator controls: type 's' + Enter (success), "
+                "'f' + Enter (fail/stop), or Ctrl+C (abort).",
+                flush=True,
+            )
 
-    def _measure_prompt_tokens() -> int | None:
-        if last_turn_tokens is not None:
-            delta_msgs = conv.messages[last_msg_count:]
-            return last_turn_tokens + estimate_logical_tokens(delta_msgs)
-        return None
+        started = time.perf_counter()
+        stop_reason = (
+            "observe_only" if (observe_only and max_turns <= 0) else "max_turns"
+        )
+        turns_run = 0
+        usage_totals = {
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "cached_tokens": 0,
+        }
+        last_turn_tokens: int | None = None
+        last_msg_count = len(conv.messages)
 
-    try:
+        def _measure_prompt_tokens() -> int | None:
+            if last_turn_tokens is not None:
+                delta_msgs = conv.messages[last_msg_count:]
+                return last_turn_tokens + estimate_logical_tokens(delta_msgs)
+            return None
+
+        loop_ready = True
         with httpx.Client(timeout=600.0, trust_env=False) as client:
             for turn_idx in range(max_turns):
                 ev = monitor.poll()
@@ -850,9 +894,7 @@ def run_real_episode(
                             for c, a in zip(parsed_calls, args_list, strict=True)
                         ]
                     )
-                    for call, tool_res in zip(
-                        parsed_calls, batch_results, strict=True
-                    ):
+                    for call, tool_res in zip(parsed_calls, batch_results, strict=True):
                         print(
                             f"[Turn {turns_run} Result] {call['name']} -> {tool_res.to_text()[:260]}",
                             flush=True,
@@ -918,17 +960,28 @@ def run_real_episode(
                         stop_reason = "operator_fail"
                         break
     except KeyboardInterrupt:
+        if not loop_ready:
+            raise
         toolkit._primitives.mark_operator_complete(success=False)
         stop_reason = "keyboard_interrupt"
     finally:
-        monitor.stop()
-        toolkit.close()
-        close_hw = getattr(hw_env, "close", None)
-        if callable(close_hw):
-            try:
-                close_hw()
-            except Exception:
-                pass
+        if monitor is not None:
+            monitor.stop()
+        # An artifact write failure must not mask the episode error or skip hardware cleanup.
+        failed = sys.exc_info()[0] is not None
+        try:
+            toolkit.close()
+        except Exception:
+            if not failed:
+                raise
+            logger.exception("Failed to close toolkit after episode error")
+        finally:
+            close_hw = getattr(hw_env, "close", None) if close_env else None
+            if callable(close_hw):
+                try:
+                    close_hw()
+                except Exception:
+                    logger.exception("Failed to close hardware backend")
 
     rollout_config = {
         "max_turns": max_turns,
@@ -981,7 +1034,7 @@ def run_real_episode(
             ),
             encoding="utf-8",
         )
-    print(f"[RealFranka] Finished: {json.dumps(outcome)}", flush=True)
+    print(f"[{label}] Finished: {json.dumps(outcome)}", flush=True)
     return outcome
 
 

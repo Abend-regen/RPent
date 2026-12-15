@@ -1,0 +1,12 @@
+# Resolve the station file relative to this file.
+station: station.yaml
+can_ports: {left: can1, right: can3}
+# Confirm the jaw closing axis in the J6 frame before enabling motion.
+jaw_axis_j6: [0, 1, 0]
+# Disable for tasks that require a specific object orientation during transport.
+parallel_jaw_symmetry: true
+# Optional per-camera depth bounds in metres, inclusive. The upper limit is 5 m.
+depth_range_m:
+  head: [0.05, 5.0]
+  left_wrist: [0.05, 5.0]
+  right_wrist: [0.05, 5.0]
