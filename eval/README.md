@@ -13,6 +13,8 @@ All five frozen benchmark manifests (`*.jsonl`) and their SHA-256 verification m
 ```text
 eval/
 ├── README.md                                  # This guide (protocol, exact benchmarks/seeds, reproduction steps)
+├── CODEX_EVAL.md                              # Codex subscription eval guide for gpt-6-astra / gpt-6.3-astra (EN)
+├── CODEX_EVAL.zh-CN.md                        # Codex subscription eval guide for gpt-6-astra / gpt-6.3-astra (ZH)
 ├── EXPERIMENTS.md                             # Official v2 evaluation ledger (+ archived v1 runs)
 ├── benchmarks/tier1/
 │   ├── build_tier1_benchmarks.py              # Deterministic generator + hard 0-train-overlap validator
@@ -31,8 +33,10 @@ eval/
 └── scripts/
     ├── stage_eval_node.sh                     # Idempotent /dev/shm/rpent_eval staging (0 shared-FS reads)
     ├── start_sglang_tp4.sh                    # TP=4 SGLang (BF16 + FA3 + fast imgproc + NEXTN MTP + mamba=1.3)
-    ├── run_tier1_eval.py                      # One-command sequential 5-env orchestrator with --resume
+    ├── run_tier1_eval.py                      # One-command sequential 5-env orchestrator with --resume (SGLang)
     ├── run_tier1_campaign.sh                  # Multi-model campaign wrapper (Base -> RL checkpoint)
+    ├── codex_rollout.py                       # RPent Harness v2 rollout driver via official `codex app-server`
+    ├── run_tier1_codex_eval.py                # One-command 5-env Codex orchestrator (no SGLang, local or SSH-tunneled)
     └── summarize_eval.py                      # Lossless full_messages metric & comparison table generator
 ```
 
@@ -347,3 +351,12 @@ To deploy the same `rpent-harness-v2` checkpoints zero-shot onto physical robots
 
 - **Single-arm & Dual-arm Franka FR3 / Panda + Robotiq 2F-85**: [`robots/rl/REAL_FRANKA_GUIDE.md`](../robots/rl/REAL_FRANKA_GUIDE.md) and [`tools/rl/real_franka/README.md`](../tools/rl/real_franka/README.md)
 - **Single-arm & Dual-arm ARX5 (X5 2023)**: [`robots/rl/REAL_ARX_GUIDE.md`](../robots/rl/REAL_ARX_GUIDE.md) and [`tools/rl/real_arx/README.md`](../tools/rl/real_arx/README.md) ([中文指南](../tools/rl/real_arx/README.zh-CN.md))
+
+---
+
+## 8. Evaluating Codex Subscription Models (`gpt-6-astra` / `gpt-6.3-astra`)
+
+To evaluate Codex-subscription models on the exact same 5-environment, 1,940-episode Tier-1 benchmark suite via the official `codex app-server --stdio` protocol (`effort=xhigh`, `8192` single-turn truncation aligned with Base, per-env `max_turns=40/50/60`, no SGLang required):
+
+- **English Guide**: [`eval/CODEX_EVAL.md`](CODEX_EVAL.md)
+- **中文评测指南**: [`eval/CODEX_EVAL.zh-CN.md`](CODEX_EVAL.zh-CN.md)
