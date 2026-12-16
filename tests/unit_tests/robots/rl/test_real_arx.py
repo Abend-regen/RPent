@@ -880,7 +880,7 @@ def test_tabletop_center_keeps_low_plate_and_corrects_tall_object(
     assert not calls
 
 
-@pytest.mark.parametrize("background", [False, True])
+@pytest.mark.parametrize("background", [0, 600, 1000, 3000])
 def test_sloped_mask_uses_full_xy_extent_and_median_z(station, background):
     from robots.rl.envs.real_arx import RealArxRLPrimitives
 
@@ -889,8 +889,8 @@ def test_sloped_mask_uses_full_xy_extent_and_median_z(station, background):
     x, y = np.mgrid[-0.05:0.05:101j, -0.04:0.04:81j]
     samples = np.stack([x, y, 0.10 + 0.4 * x], axis=-1).reshape(-1, 3)
     if background:
-        # More than 5% distant points would move the unfiltered P95.
-        samples = np.vstack([samples, np.tile([0.22, 0, 0], (600, 1))])
+        # Vary contamination across both the P5/P95 and P10/P90 cutoffs.
+        samples = np.vstack([samples, np.tile([0.22, 0, 0], (background, 1))])
     with closing(ArxStation(config, "right", "task")) as env:
         prim = RealArxRLPrimitives(env=env, check_cancelled=lambda: None)
         _, center = prim._mask_surface_sample(samples, {})
