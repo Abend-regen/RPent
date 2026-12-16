@@ -571,12 +571,59 @@ def test_eval_suite_v2_alignment_and_configs() -> None:
         REPO_ROOT / "eval/scripts/run_tier1_eval.py", "run_tier1_eval_mod"
     )
     specs = run_eval_mod.ENV_SPECS
+    assert tuple(run_eval_mod.DEFAULT_ENV_ORDER) == (
+        "libero",
+        "liberopro",
+        "metaworld",
+        "maniskill",
+        "robopaint",
+        "robotwin",
+        "robolab",
+        "robodojo",
+        "robouniverse",
+    )
+    assert specs["libero"]["max_turns"] == 40
     assert specs["liberopro"]["max_turns"] == 40
+    assert specs["metaworld"]["max_turns"] == 40
+    assert specs["maniskill"]["max_turns"] == 40
+    assert specs["robopaint"]["max_turns"] == 80
     assert specs["robotwin"]["max_turns"] == 40
     assert specs["robolab"]["max_turns"] == 40
     assert specs["robodojo"]["max_turns"] == 60
     assert specs["robouniverse"]["max_turns"] == 50
     assert specs["robolab"]["concurrency"] == 30
+    assert specs["libero"]["pool_group"] == specs["liberopro"]["pool_group"] == "libero"
+
+    # Verify GPU remapping helper preserves strict Isaac/SAM3/RoboPaint isolation
+    assert run_eval_mod.parse_gpu_list("0,1,2,4") == (0, 1, 2, 4)
+    rp_cfg = yaml.safe_load(
+        (REPO_ROOT / "eval/configs/simpool_robopaint.yaml").read_text(encoding="utf-8")
+    )
+    remapped_rp = run_eval_mod.remap_simpool_config(rp_cfg, (0, 2, 3, 4))
+    assert remapped_rp["robopaint_reward"]["gpus"] == [3]
+    assert remapped_rp["simulators"]["robopaint"]["gpus"] == [4]
+    rl_cfg_raw = yaml.safe_load(
+        (REPO_ROOT / "eval/configs/simpool_robolab.yaml").read_text(encoding="utf-8")
+    )
+    remapped_rl = run_eval_mod.remap_simpool_config(rl_cfg_raw, (0, 1, 2, 4))
+    assert remapped_rl["simulators"]["robolab"]["gpus"] == [0, 1, 2]
+    assert remapped_rl["sam3"]["gpus"] == [4]
+
+    # Verify all 8 simpool YAML configs load cleanly
+    for cfg_name in (
+        "simpool_liberopro.yaml",
+        "simpool_metaworld.yaml",
+        "simpool_maniskill.yaml",
+        "simpool_robopaint.yaml",
+        "simpool_robotwin.yaml",
+        "simpool_robolab.yaml",
+        "simpool_robodojo.yaml",
+        "simpool_robouniverse.yaml",
+    ):
+        parsed_cfg = yaml.safe_load(
+            (REPO_ROOT / "eval/configs" / cfg_name).read_text(encoding="utf-8")
+        )
+        assert isinstance(parsed_cfg, dict) and parsed_cfg.get("simulators"), cfg_name
 
     robolab_cfg = yaml.safe_load(
         (REPO_ROOT / "eval/configs/simpool_robolab.yaml").read_text(encoding="utf-8")
@@ -690,18 +737,116 @@ def test_eval_suite_v2_alignment_and_configs() -> None:
     assert '"--keep-recent-images"' in tier1_src
     assert '"--keep-recent-thinking"' in tier1_src
 
-    # Verify committed Tier-1 benchmark JSONLs match manifest.json SHA-256 digests and counts
+    # Verify all 9 committed simulation benchmark JSONLs match manifest.json SHA-256 digests and counts
     import hashlib
 
     bench_dir = REPO_ROOT / "eval/benchmarks/tier1"
     manifest = json.loads((bench_dir / "manifest.json").read_text(encoding="utf-8"))
-    assert manifest["total_episodes"] == 1940
+    assert manifest["num_benchmarks"] == 9
+    assert manifest["total_episodes"] == 2465
+    assert manifest["zero_train_overlap_verified"] is True
+    expected_counts = {
+        "libero": 200,
+        "liberopro": 780,
+        "robolab": 240,
+        "robodojo": 270,
+        "robouniverse": 200,
+        "robotwin": 250,
+        "metaworld": 275,
+        "maniskill": 220,
+        "robopaint": 30,
+    }
+    assert set(manifest["benchmarks"].keys()) == set(expected_counts.keys())
     total_lines = 0
     for env_key, info in manifest["benchmarks"].items():
         p = bench_dir / info["file"]
-        assert p.is_file(), f"Missing Tier-1 benchmark file for {env_key}: {p}"
+        assert p.is_file(), f"Missing benchmark file for {env_key}: {p}"
         assert hashlib.sha256(p.read_bytes()).hexdigest() == info["sha256"]
         n_lines = sum(1 for ln in p.read_text(encoding="utf-8").splitlines() if ln.strip())
-        assert n_lines == info["count"]
+        assert n_lines == info["count"] == expected_counts[env_key]
         total_lines += n_lines
-    assert total_lines == 1940
+    assert total_lines == 2465
+
+    # Verify RoboDojo uses strictly held-out layouts 20..24 (zero overlap with 0..19 training layouts)
+    assert manifest["benchmarks"]["robodojo"]["layouts"] == [20, 21, 22, 23, 24]
+    # Verify MetaWorld uses mt1_seed=1000 for 45 ID tasks + 5 OOD unseen tasks
+    assert manifest["benchmarks"]["metaworld"]["id_mt1_seed"] == 1000
+    assert manifest["benchmarks"]["metaworld"]["by_split"] == {
+        "ml45_id_unseen_seed": 225,
+        "ml45_ood_unseen_task": 50,
+    }
+
+
+def test_metaworld_mt1_seed_forwarding_and_summarize_9env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify MetaWorldBackend passes mt1_seed cleanly and summarize_eval handles all 9 envs."""
+    from robots.rl.envs.registry import MetaWorldBackend
+
+    seen: list[tuple[str, dict[str, Any]]] = []
+
+    class FakeLocalMetaWorldEnv:
+        def __init__(self, task_name, index, max_episode_steps=10000, task_language=None, *, render_quality=None, mt1_seed=0):
+            seen.append(("init", {"task_name": task_name, "index": index, "mt1_seed": mt1_seed}))
+
+        def reset_episode(self, index, max_episode_steps=10000, task_language=None, *, mt1_seed=0):
+            seen.append(("reset", {"index": index, "mt1_seed": mt1_seed}))
+
+        def close(self):
+            pass
+
+    import robots.rl.envs.metaworld as mw_mod
+
+    monkeypatch.setattr(mw_mod, "LocalMetaWorldEnv", FakeLocalMetaWorldEnv)
+    host = type("Host", (), {"render_quality": "fast"})()
+    backend = MetaWorldBackend()
+    backend.open_episode(host, {"task_name": "reach-v3", "seed": 2, "mt1_seed": 1000}, 500)
+    backend.open_episode(host, {"task_name": "reach-v3", "seed": 3}, 500)
+    assert seen == [
+        ("init", {"task_name": "reach-v3", "index": 2, "mt1_seed": 1000}),
+        ("reset", {"index": 3, "mt1_seed": 0}),
+    ]
+
+    # Verify summarize_eval parses RoboPaint continuous reward, MetaWorld splits, ManiSkill arms, and LIBERO split
+    sum_mod = _load_module(REPO_ROOT / "eval/scripts/summarize_eval.py", "summarize_eval_9env")
+    splitter = sum_mod.TokenSplitter(None)
+
+    # Mock RoboPaint run with 2 episodes (1 pass 0.80, 1 fail 0.30)
+    rp_dir = tmp_path / "m1" / "robopaint" / "episodes"
+    for idx, (qid, st, rew) in enumerate(
+        [
+            ("robopaint:robopaint-test-ood-30-v1:stage1_ood_01:seed2026", 1, 0.80),
+            ("robopaint:robopaint-test-ood-30-v1:stage2_ood_01:seed2026", 2, 0.30),
+        ]
+    ):
+        ep_d = rp_dir / f"ep_{idx}"
+        ep_d.mkdir(parents=True)
+        (ep_d / "trajectory.json").write_text(
+            json.dumps(
+                {
+                    "query_id": qid,
+                    "environment": "robopaint",
+                    "outcome": {
+                        "query_id": qid,
+                        "environment": "robopaint",
+                        "task": {"stage": st},
+                        "success": rew >= 0.5,
+                        "reward": rew,
+                        "turns": 10,
+                        "termination_reason": "submit_painting",
+                    },
+                    "usage": {"prompt_tokens": 1000, "completion_tokens": 200, "cached_tokens": 500},
+                    "full_messages": [],
+                }
+            ),
+            encoding="utf-8",
+        )
+    rp_sum = sum_mod.summarize_env_run(
+        "robopaint",
+        tmp_path / "m1" / "robopaint",
+        REPO_ROOT / "eval/benchmarks/tier1/robopaint_30.jsonl",
+        splitter,
+    )
+    assert rp_sum["overall"]["completed"] == 2
+    assert rp_sum["overall"]["sr_pct"] == pytest.approx(50.0)
+    assert rp_sum["overall"]["score_0_100"] == pytest.approx(55.0)
+    assert rp_sum["breakdown"]["by_stage"]["stage1"]["score_0_100"] == pytest.approx(80.0)
+    assert rp_sum["breakdown"]["by_stage"]["stage2"]["score_0_100"] == pytest.approx(30.0)

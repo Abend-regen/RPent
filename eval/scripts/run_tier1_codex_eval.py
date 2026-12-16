@@ -45,13 +45,45 @@ SERVE_HOST_PY = Path(os.environ.get("RPENT_SERVE_PYTHON", sys.executable))
 DEFAULT_OUTPUT_ROOT = Path(os.environ.get("RPENT_EVAL_OUTPUT_ROOT", "./eval_runs"))
 
 ENV_SPECS: dict[str, dict[str, Any]] = {
-    "liberopro": {
-        "benchmark": "liberopro_980.jsonl",
+    "libero": {
+        "benchmark": "libero_200.jsonl",
         "config": "simpool_liberopro.yaml",
         "sim_key": "libero",
         "port": 28561,
         "max_turns": 40,
-        "expected": 980,
+        "expected": 200,
+    },
+    "liberopro": {
+        "benchmark": "liberopro_780.jsonl",
+        "config": "simpool_liberopro.yaml",
+        "sim_key": "libero",
+        "port": 28561,
+        "max_turns": 40,
+        "expected": 780,
+    },
+    "metaworld": {
+        "benchmark": "metaworld_275.jsonl",
+        "config": "simpool_metaworld.yaml",
+        "sim_key": "metaworld",
+        "port": 28565,
+        "max_turns": 40,
+        "expected": 275,
+    },
+    "maniskill": {
+        "benchmark": "maniskill_220.jsonl",
+        "config": "simpool_maniskill.yaml",
+        "sim_key": "maniskill",
+        "port": 28567,
+        "max_turns": 40,
+        "expected": 220,
+    },
+    "robopaint": {
+        "benchmark": "robopaint_30.jsonl",
+        "config": "simpool_robopaint.yaml",
+        "sim_key": "robopaint",
+        "port": 28566,
+        "max_turns": 80,
+        "expected": 30,
     },
     "robotwin": {
         "benchmark": "robotwin_250.jsonl",
@@ -87,7 +119,17 @@ ENV_SPECS: dict[str, dict[str, Any]] = {
     },
 }
 
-DEFAULT_ENV_ORDER = ("liberopro", "robotwin", "robolab", "robodojo", "robouniverse")
+DEFAULT_ENV_ORDER = (
+    "libero",
+    "liberopro",
+    "metaworld",
+    "maniskill",
+    "robopaint",
+    "robotwin",
+    "robolab",
+    "robodojo",
+    "robouniverse",
+)
 
 
 def log(msg: str) -> None:

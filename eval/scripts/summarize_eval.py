@@ -296,8 +296,19 @@ def _parse_episode(
     cached_tokens = int(usage.get("cached_tokens") or 0)
     compactions = int(outcome.get("compaction_count") or len(data.get("compaction_events") or []))
     progress = outcome.get("progress_score")
-    if isinstance(progress, (int, float)) and math.isfinite(progress):
-        progress_f: float | None = float(progress)
+    raw_reward = outcome.get("reward")
+    env_tag = str(data.get("environment") or outcome.get("environment") or "").lower()
+    if env_tag == "robopaint":
+        if isinstance(raw_reward, (int, float)) and not isinstance(raw_reward, bool) and math.isfinite(raw_reward):
+            progress_f: float | None = float(raw_reward)
+        elif isinstance(progress, (int, float)) and not isinstance(progress, bool) and math.isfinite(progress):
+            progress_f = float(progress)
+        else:
+            progress_f = 0.0
+    elif isinstance(progress, (int, float)) and not isinstance(progress, bool) and math.isfinite(progress):
+        progress_f = float(progress)
+    elif isinstance(raw_reward, (int, float)) and not isinstance(raw_reward, bool) and math.isfinite(raw_reward):
+        progress_f = float(raw_reward)
     else:
         progress_f = 1.0 if outcome.get("success") else 0.0
 
@@ -480,6 +491,18 @@ def _env_specific_breakdown(
     eps: list[dict[str, Any]],
     manifest: dict[str, dict[str, Any]] | None,
 ) -> dict[str, Any]:
+    if env_name == "libero":
+        by_suite: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for e in eps:
+            suite = str(e["task"].get("suite") or "unknown")
+            by_suite[suite].append(e)
+        return {
+            "by_suite": {
+                s: _bucket_sr(by_suite.get(s, []))
+                for s in ("libero_spatial", "libero_object", "libero_goal", "libero_10")
+            },
+        }
+
     if env_name == "liberopro":
         by_pert: dict[str, list[dict[str, Any]]] = defaultdict(list)
         by_fam: dict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -493,27 +516,28 @@ def _env_specific_breakdown(
 
         std_eps = by_pert.get("base", [])
         pro_eps = [e for p, lst in by_pert.items() if p != "base" for e in lst]
-        std_4 = {
-            s: _bucket_sr(by_suite.get(s, []))
-            for s in ("libero_spatial", "libero_object", "libero_goal", "libero_10")
-        }
         pro_4 = {
             p: _bucket_sr(by_pert.get(p, []))
             for p in ("task", "swap", "lan", "object")
         }
-        return {
-            "standard_4suites": _bucket_sr(std_eps),
-            "standard_by_suite": std_4,
+        out: dict[str, Any] = {
             "pro_4perturbations": _bucket_sr(pro_eps),
             "pro_by_perturbation": pro_4,
-            "libero_10_ood_standard": _bucket_sr(by_suite.get("libero_10", [])),
-            "libero_10_ood_all_5suites": _bucket_sr(by_fam.get("libero_10", [])),
             "by_suite_family": {
                 fam: _bucket_sr(by_fam.get(fam, []))
                 for fam in ("libero_spatial", "libero_object", "libero_goal", "libero_10")
             },
             "by_suite": {s: _bucket_sr(lst) for s, lst in sorted(by_suite.items())},
         }
+        if std_eps:
+            out["standard_4suites"] = _bucket_sr(std_eps)
+            out["standard_by_suite"] = {
+                s: _bucket_sr(by_suite.get(s, []))
+                for s in ("libero_spatial", "libero_object", "libero_goal", "libero_10")
+            }
+            out["libero_10_ood_standard"] = _bucket_sr(by_suite.get("libero_10", []))
+            out["libero_10_ood_all_5suites"] = _bucket_sr(by_fam.get("libero_10", []))
+        return out
 
     if env_name == "robolab":
         by_diff: dict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -606,6 +630,70 @@ def _env_specific_breakdown(
             "by_task": {k: _bucket_sr(v) for k, v in sorted(by_task.items())},
         }
 
+    if env_name == "metaworld":
+        by_split: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        by_task: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for e in eps:
+            split = str(e["task"].get("split") or "unknown")
+            tname = str(e["task"].get("task_name") or "unknown")
+            by_split[split].append(e)
+            by_task[tname].append(e)
+        task_srs = [
+            100.0 * sum(1 for x in lst if x["success"]) / len(lst)
+            for lst in by_task.values()
+            if lst
+        ]
+        solved_tasks = sum(1 for lst in by_task.values() if any(x["success"] for x in lst))
+        return {
+            "mt50_macro_sr_pct": round(sum(task_srs) / len(task_srs), 2) if task_srs else 0.0,
+            "num_tasks_seen": len(by_task),
+            "tasks_with_any_success": solved_tasks,
+            "ml45_id_unseen_seed": _bucket_sr(by_split.get("ml45_id_unseen_seed", [])),
+            "ml45_ood_unseen_task": _bucket_sr(by_split.get("ml45_ood_unseen_task", [])),
+            "by_task": {k: _bucket_sr(v) for k, v in sorted(by_task.items())},
+        }
+
+    if env_name == "maniskill":
+        by_arm: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        by_task: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for e in eps:
+            tname = str(e["task"].get("task_name") or "unknown")
+            arm = str(
+                e["task"].get("arm_mode")
+                or ("dual" if tname.startswith("TwoRobot") else "single")
+            )
+            by_arm[arm].append(e)
+            by_task[tname].append(e)
+        solved_tasks = sum(1 for lst in by_task.values() if any(x["success"] for x in lst))
+        return {
+            "num_tasks_seen": len(by_task),
+            "tasks_with_any_success": solved_tasks,
+            "single_arm": _bucket_sr(by_arm.get("single", [])),
+            "dual_arm": _bucket_sr(by_arm.get("dual", [])),
+            "by_task": {k: _bucket_sr(v) for k, v in sorted(by_task.items())},
+        }
+
+    if env_name == "robopaint":
+        by_stage: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for e in eps:
+            st = e["task"].get("stage")
+            st_key = f"stage{int(st)}" if st is not None else "unknown"
+            by_stage[st_key].append(e)
+        submitted = sum(
+            1
+            for e in eps
+            if e.get("termination_reason") in {"submit_painting", "success"}
+        )
+        return {
+            "mean_score_0_100": _bucket_sr(eps, include_score=True)["score_0_100"],
+            "pass_rate_ge_0_5_pct": _bucket_sr(eps)["sr_pct"],
+            "submitted_episodes": submitted,
+            "by_stage": {
+                st: _bucket_sr(by_stage.get(st, []), include_score=True)
+                for st in ("stage1", "stage2", "stage3")
+            },
+        }
+
     return {}
 
 
@@ -643,7 +731,7 @@ def summarize_env_run(
         else 0
     )
 
-    include_score = env_name in {"robolab", "robodojo"}
+    include_score = env_name in {"robolab", "robodojo", "robopaint"}
     return {
         "env": env_name,
         "run_dir": str(run_dir),
@@ -661,14 +749,28 @@ def summarize_env_run(
 
 
 BENCHMARK_FILES = {
-    "liberopro": "liberopro_980.jsonl",
-    "robotwin": "robotwin_250.jsonl",
+    "libero": "libero_200.jsonl",
+    "liberopro": "liberopro_780.jsonl",
     "robolab": "robolab_240.jsonl",
     "robodojo": "robodojo_270.jsonl",
     "robouniverse": "robouniverse_200.jsonl",
+    "robotwin": "robotwin_250.jsonl",
+    "metaworld": "metaworld_275.jsonl",
+    "maniskill": "maniskill_220.jsonl",
+    "robopaint": "robopaint_30.jsonl",
 }
 
-ENV_ORDER = ("liberopro", "robotwin", "robolab", "robodojo", "robouniverse")
+ENV_ORDER = (
+    "libero",
+    "liberopro",
+    "robolab",
+    "robodojo",
+    "robouniverse",
+    "robotwin",
+    "metaworld",
+    "maniskill",
+    "robopaint",
+)
 
 
 def _fmt(val: Any, suffix: str = "", digits: int = 2) -> str:
@@ -680,7 +782,7 @@ def _fmt(val: Any, suffix: str = "", digits: int = 2) -> str:
 
 
 def render_markdown(models_report: dict[str, dict[str, Any]], model_tags: list[str]) -> str:
-    lines: list[str] = ["# Tier-1 5-Environment Evaluation Summary\n"]
+    lines: list[str] = ["# 9-Environment Simulation Evaluation Summary\n"]
 
     # Table 1: Headline Success Rate Comparison
     lines.append("## 1. Headline Success Rate & Official Scores\n")
@@ -707,26 +809,45 @@ def render_markdown(models_report: dict[str, dict[str, Any]], model_tags: list[s
             cur = cur[k]
         return cur
 
-    add_row("LIBERO-PRO (980)", "Overall SR", lambda r: _g(r, "liberopro", "overall", "sr_pct"))
-    add_row("LIBERO-PRO", "Standard 4-Suite SR (200)", lambda r: _g(r, "liberopro", "breakdown", "standard_4suites", "sr_pct"))
-    add_row("LIBERO-PRO", "Pro 4-Perturb SR (780)", lambda r: _g(r, "liberopro", "breakdown", "pro_4perturbations", "sr_pct"))
+    # 1. LIBERO (200)
+    add_row("LIBERO (200)", "Overall SR (4 Suites)", lambda r: _g(r, "libero", "overall", "sr_pct"))
+    for s in ("libero_spatial", "libero_object", "libero_goal", "libero_10"):
+        add_row("LIBERO", f"  - {s}", lambda r, s=s: _g(r, "libero", "breakdown", "by_suite", s, "sr_pct"))
+    # 2. LIBERO-PRO (780)
+    add_row("LIBERO-PRO (780, OOD)", "Overall Pro SR (4-Perturb)", lambda r: _g(r, "liberopro", "overall", "sr_pct"))
     for p in ("task", "swap", "lan", "object"):
         add_row("LIBERO-PRO", f"  - Pro: {p}", lambda r, p=p: _g(r, "liberopro", "breakdown", "pro_by_perturbation", p, "sr_pct"))
-    add_row("LIBERO-PRO", "  - libero_10 OOD (Std 50)", lambda r: _g(r, "liberopro", "breakdown", "libero_10_ood_standard", "sr_pct"))
-    add_row("LIBERO-PRO", "  - libero_10 OOD (All 240)", lambda r: _g(r, "liberopro", "breakdown", "libero_10_ood_all_5suites", "sr_pct"))
-    add_row("RoboTwin 2.0 (250)", "Overall SR", lambda r: _g(r, "robotwin", "overall", "sr_pct"))
+    # 3. RoboLab-120 (240)
     add_row("RoboLab-120 (240)", "Overall SR", lambda r: _g(r, "robolab", "overall", "sr_pct"))
     add_row("RoboLab-120 (240)", "Official Score (0-100)", lambda r: _g(r, "robolab", "overall", "score_0_100"), suffix="")
     for d in ("simple", "moderate", "complex"):
         add_row("RoboLab-120", f"  - {d.capitalize()} SR", lambda r, d=d: _g(r, "robolab", "breakdown", "by_difficulty", d, "sr_pct"))
-    add_row("RoboDojo (270, OOD)", "Micro SR (54 settings)", lambda r: _g(r, "robodojo", "overall", "sr_pct"))
-    add_row("RoboDojo (270, OOD)", "5-Dim Macro SR", lambda r: _g(r, "robodojo", "breakdown", "official_5dim_macro_sr_pct"))
-    add_row("RoboDojo (270, OOD)", "5-Dim Macro Score (0-100)", lambda r: _g(r, "robodojo", "breakdown", "official_5dim_macro_score_0_100"), suffix="")
+    # 4. RoboDojo (270)
+    add_row("RoboDojo (270, l=20..24)", "Micro SR (54 settings)", lambda r: _g(r, "robodojo", "overall", "sr_pct"))
+    add_row("RoboDojo (270, l=20..24)", "5-Dim Macro SR", lambda r: _g(r, "robodojo", "breakdown", "official_5dim_macro_sr_pct"))
+    add_row("RoboDojo (270, l=20..24)", "5-Dim Macro Score (0-100)", lambda r: _g(r, "robodojo", "breakdown", "official_5dim_macro_score_0_100"), suffix="")
     for dim in ROBODOJO_DIMENSIONS:
         add_row("RoboDojo", f"  - {dim} SR", lambda r, dim=dim: _g(r, "robodojo", "breakdown", "by_dimension", dim, "sr_pct"))
+    # 5. RoboUniverse (200)
     add_row("RoboUniverse (200, OOD)", "Overall SR", lambda r: _g(r, "robouniverse", "overall", "sr_pct"))
     add_row("RoboUniverse", "  - Franka Single-Arm (100)", lambda r: _g(r, "robouniverse", "breakdown", "franka_single_arm", "sr_pct"))
     add_row("RoboUniverse", "  - AgileX Dual-Arm (100)", lambda r: _g(r, "robouniverse", "breakdown", "agilex_dual_arm", "sr_pct"))
+    # 6. RoboTwin 2.0 (250)
+    add_row("RoboTwin 2.0 (250)", "Overall SR (249 valid)", lambda r: _g(r, "robotwin", "overall", "sr_pct"))
+    # 7. MetaWorld MT50 (275)
+    add_row("MetaWorld MT50 (275)", "MT50 Macro SR (50 tasks)", lambda r: _g(r, "metaworld", "breakdown", "mt50_macro_sr_pct"))
+    add_row("MetaWorld MT50", "  - ML45-ID Unseen Seed (225)", lambda r: _g(r, "metaworld", "breakdown", "ml45_id_unseen_seed", "sr_pct"))
+    add_row("MetaWorld MT50", "  - ML45-OOD Unseen Tasks (50)", lambda r: _g(r, "metaworld", "breakdown", "ml45_ood_unseen_task", "sr_pct"))
+    # 8. ManiSkill (220)
+    add_row("ManiSkill (220)", "Overall SR (22 tasks)", lambda r: _g(r, "maniskill", "overall", "sr_pct"))
+    add_row("ManiSkill", "  - Single-Arm (200)", lambda r: _g(r, "maniskill", "breakdown", "single_arm", "sr_pct"))
+    add_row("ManiSkill", "  - Dual-Arm (20)", lambda r: _g(r, "maniskill", "breakdown", "dual_arm", "sr_pct"))
+    # 9. RoboPaint OOD (30)
+    add_row("RoboPaint OOD (30)", "Mean Visual Score (0-100)", lambda r: _g(r, "robopaint", "overall", "score_0_100"), suffix="")
+    add_row("RoboPaint OOD (30)", "Pass Rate (>=0.5)", lambda r: _g(r, "robopaint", "overall", "sr_pct"))
+    for st in ("stage1", "stage2", "stage3"):
+        add_row("RoboPaint OOD", f"  - {st.capitalize()} Score (0-100)", lambda r, st=st: _g(r, "robopaint", "breakdown", "by_stage", st, "score_0_100"), suffix="")
+        add_row("RoboPaint OOD", f"  - {st.capitalize()} Pass Rate", lambda r, st=st: _g(r, "robopaint", "breakdown", "by_stage", st, "sr_pct"))
 
     # Table 2: Efficiency, Tokens & Compaction (All vs Success-Only)
     lines.append("\n## 2. Turn, Token & Compaction Efficiency (All / Success-Only)\n")

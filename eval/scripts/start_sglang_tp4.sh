@@ -36,6 +36,7 @@ MAX_RUNNING_REQUESTS="${MAX_RUNNING_REQUESTS:-256}"
 CUDA_GRAPH_MAX_BS="${CUDA_GRAPH_MAX_BS:-128}"
 ATTENTION_BACKEND="${ATTENTION_BACKEND:-fa3}"
 MM_ATTENTION_BACKEND="${MM_ATTENTION_BACKEND:-fa3}"
+CONTEXT_LENGTH="${CONTEXT_LENGTH:-65536}"
 DIST_PORT="${SGLANG_DIST_PORT:-29510}"
 
 if [[ -n "$SGLANG_ENV_SCRIPT" && -f "$SGLANG_ENV_SCRIPT" ]]; then
@@ -116,7 +117,7 @@ CMD=(
   --port "$PORT"
   --nccl-port "$DIST_PORT"
   --tp-size 4
-  --context-length 65536
+  --context-length "$CONTEXT_LENGTH"
   --mem-fraction-static "$MEM_FRACTION_STATIC"
   --mamba-full-memory-ratio "$MAMBA_FULL_MEMORY_RATIO"
   --mamba-radix-cache-strategy extra_buffer

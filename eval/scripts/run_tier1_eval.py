@@ -1,20 +1,25 @@
 #!/usr/bin/env python3
-"""Single-node 4+4 Tier-1 evaluation orchestrator (SGLang TP=4 on GPUs 4..7 + 1 SimPool at a time on GPUs 0..3).
+"""Single-node 4+4 9-environment simulation evaluation orchestrator.
 
-Features:
-- Starts or reuses SGLang TP=4 (BF16 + MTP + mamba_full_memory_ratio=1.3 + NCCL_NVLS_ENABLE=0).
-- Runs environments sequentially in fast-to-slow order:
-    liberopro (980) -> robotwin (250) -> robolab (240) -> robodojo (270) -> robouniverse (200)
-- Between environments, cleanly stops serve.py, all simulator/SAM3/CuRobo workers, and CUDA MPS
-  daemons on GPUs 0..3, clears /dev/shm/sem.carbonite-*, and verifies GPUs 0..3 return to ~0 MiB.
-- Drives RPent's unmodified `robots.rl.sft.rollout` with exact RL-aligned evaluation parameters,
-  full-pool concurrency, `--save-trajectory`, `--resume`, and automatic infra-retry sweeps until
-  100% of scheduled episodes complete.
+Default GPU layout on an 8-GPU node:
+- SGLang TP=4 on GPUs 4,5,6,7 (`--sglang-gpus 4,5,6,7`)
+- One SimPool at a time on GPUs 0,1,2,3 (`--sim-gpus 0,1,2,3`), with strict physical GPU isolation:
+  * Isaac Sim environments (robolab, robodojo, robouniverse) run pure Isaac on sim_gpus[0..2]
+    and pure SAM3 on sim_gpus[3] (never co-located with Xorg or SAM3).
+  * RoboPaint runs Unity workers on sim_gpus[3] via headless Xorg :{100 + sim_gpus[3]} and
+    DINOv2+SigLIP robopaint_reward on sim_gpus[2] (zero Xorg on Isaac GPUs sim_gpus[0..2]).
+  * Non-Isaac headless EGL/Vulkan environments (libero, liberopro, metaworld, maniskill, robotwin)
+    use all 4 sim_gpus[0..3].
+- Adjacent environments sharing a `pool_group` (libero -> liberopro) reuse the same warm SimPool.
+- Drives RPent's `robots.rl.rollout` with exact RUA-R1 unified simulation evaluation defaults:
+  T=1.0, top_p=0.95, top_k=20, keep=6/2/2, max_parallel_read_calls=1, max_output_retries=1,
+  `--save-trajectory`, `--resume`, and automatic infra-retry sweeps until completion.
 """
 
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import os
 import signal
@@ -38,69 +43,182 @@ DEFAULT_TOKENIZER_ENV = os.environ.get("RPENT_EVAL_TOKENIZER", "")
 DEFAULT_OUTPUT_ROOT = Path(os.environ.get("RPENT_EVAL_OUTPUT_ROOT", "./eval_runs"))
 
 ENV_SPECS: dict[str, dict[str, Any]] = {
-    "liberopro": {
-        "benchmark": "liberopro_980.jsonl",
+    "libero": {
+        "benchmark": "libero_200.jsonl",
         "config": "simpool_liberopro.yaml",
+        "pool_group": "libero",
         "sim_key": "libero",
         "port": 28561,
         "concurrency": 48,
         "max_turns": 40,
-        "expected": 980,
+        "expected": 200,
+        "min_valid": 200,
         "health_urls": ["http://127.0.0.1:28561/health"],
+        "is_isaac": False,
+    },
+    "liberopro": {
+        "benchmark": "liberopro_780.jsonl",
+        "config": "simpool_liberopro.yaml",
+        "pool_group": "libero",
+        "sim_key": "libero",
+        "port": 28561,
+        "concurrency": 48,
+        "max_turns": 40,
+        "expected": 780,
+        "min_valid": 780,
+        "health_urls": ["http://127.0.0.1:28561/health"],
+        "is_isaac": False,
+    },
+    "metaworld": {
+        "benchmark": "metaworld_275.jsonl",
+        "config": "simpool_metaworld.yaml",
+        "pool_group": "metaworld",
+        "sim_key": "metaworld",
+        "port": 28565,
+        "concurrency": 48,
+        "max_turns": 40,
+        "expected": 275,
+        "min_valid": 275,
+        "health_urls": ["http://127.0.0.1:28565/health"],
+        "is_isaac": False,
+    },
+    "maniskill": {
+        "benchmark": "maniskill_220.jsonl",
+        "config": "simpool_maniskill.yaml",
+        "pool_group": "maniskill",
+        "sim_key": "maniskill",
+        "port": 28567,
+        "concurrency": 48,
+        "max_turns": 40,
+        "expected": 220,
+        "min_valid": 220,
+        "health_urls": ["http://127.0.0.1:28567/health"],
+        "is_isaac": False,
+    },
+    "robopaint": {
+        "benchmark": "robopaint_30.jsonl",
+        "config": "simpool_robopaint.yaml",
+        "pool_group": "robopaint",
+        "sim_key": "robopaint",
+        "port": 28566,
+        "concurrency": 24,
+        "max_turns": 80,
+        "expected": 30,
+        "min_valid": 30,
+        "health_urls": [
+            "http://127.0.0.1:28569/health",
+            "http://127.0.0.1:28566/health",
+        ],
         "is_isaac": False,
     },
     "robotwin": {
         "benchmark": "robotwin_250.jsonl",
         "config": "simpool_robotwin.yaml",
+        "pool_group": "robotwin",
         "sim_key": "robotwin",
         "port": 28562,
         "concurrency": 48,
         "max_turns": 40,
         "expected": 250,
+        "min_valid": 249,
         "health_urls": ["http://127.0.0.1:28562/health"],
         "is_isaac": False,
     },
     "robolab": {
         "benchmark": "robolab_240.jsonl",
         "config": "simpool_robolab.yaml",
+        "pool_group": "robolab",
         "sim_key": "robolab",
         "port": 28564,
         "concurrency": 30,
         "max_turns": 40,
         "expected": 240,
+        "min_valid": 240,
         "health_urls": ["http://127.0.0.1:28564/health"],
         "is_isaac": True,
     },
     "robodojo": {
         "benchmark": "robodojo_270.jsonl",
         "config": "simpool_robodojo.yaml",
+        "pool_group": "robodojo",
         "sim_key": "robodojo",
         "port": 28563,
         "concurrency": 27,
         "max_turns": 60,
         "expected": 270,
+        "min_valid": 270,
         "health_urls": ["http://127.0.0.1:28563/health"],
         "is_isaac": True,
     },
     "robouniverse": {
         "benchmark": "robouniverse_200.jsonl",
         "config": "simpool_robouniverse.yaml",
+        "pool_group": "robouniverse",
         "sim_key": "robouniverse",
         "port": 28568,
         "concurrency": 42,
         "max_turns": 50,
         "expected": 200,
+        "min_valid": 200,
         "health_urls": ["http://127.0.0.1:28568/health"],
         "is_isaac": True,
     },
 }
 
-DEFAULT_ENV_ORDER = ("liberopro", "robotwin", "robolab", "robodojo", "robouniverse")
+DEFAULT_ENV_ORDER = (
+    "libero",
+    "liberopro",
+    "metaworld",
+    "maniskill",
+    "robopaint",
+    "robotwin",
+    "robolab",
+    "robodojo",
+    "robouniverse",
+)
 
 
 def log(msg: str) -> None:
     ts = time.strftime("%Y-%m-%d %H:%M:%S")
-    print(f"[{ts}] [tier1_eval] {msg}", flush=True)
+    print(f"[{ts}] [sim_eval] {msg}", flush=True)
+
+
+def parse_gpu_list(raw: str) -> tuple[int, ...]:
+    vals = tuple(int(tok.strip()) for tok in raw.split(",") if tok.strip())
+    if len(vals) != 4 or len(set(vals)) != 4:
+        raise ValueError(f"Expected 4 distinct GPU indices, got {raw!r}")
+    return vals
+
+
+def remap_simpool_config(
+    cfg: dict[str, Any], sim_gpus: tuple[int, ...]
+) -> dict[str, Any]:
+    """Remap logical GPU slots 0..3 in a simpool YAML to physical ``sim_gpus``."""
+    out = copy.deepcopy(cfg)
+    if sim_gpus == (0, 1, 2, 3):
+        return out
+
+    def _remap(gpu_list: list[int] | None) -> list[int] | None:
+        if gpu_list is None:
+            return None
+        mapped: list[int] = []
+        for g in gpu_list:
+            gi = int(g)
+            if 0 <= gi < len(sim_gpus):
+                mapped.append(int(sim_gpus[gi]))
+            else:
+                mapped.append(gi)
+        return mapped
+
+    for sec in ("sam3", "curobo", "robopaint_reward"):
+        if isinstance(out.get(sec), dict) and "gpus" in out[sec]:
+            out[sec]["gpus"] = _remap(out[sec]["gpus"])
+    sims = out.get("simulators")
+    if isinstance(sims, dict):
+        for sim_cfg in sims.values():
+            if isinstance(sim_cfg, dict) and "gpus" in sim_cfg:
+                sim_cfg["gpus"] = _remap(sim_cfg["gpus"])
+    return out
 
 
 def http_get_json(url: str, timeout: float = 5.0) -> tuple[bool, Any]:
@@ -132,7 +250,9 @@ def wait_http_ok(
                 pid = int(pid_file.read_text().strip())
                 os.kill(pid, 0)
             except (ValueError, ProcessLookupError):
-                raise RuntimeError(f"{label} process exited prematurely before becoming ready!")
+                raise RuntimeError(
+                    f"{label} process exited prematurely before becoming ready!"
+                )
         results = {}
         all_ok = True
         for u in urls:
@@ -168,12 +288,44 @@ def get_gpu_mem_mib(gpus: tuple[int, ...] = (0, 1, 2, 3)) -> dict[int, int]:
     return res
 
 
-def teardown_simpool(pid_file: Path | None = None) -> None:
-    """Cleanly stop serve.py and all simulator / SAM3 / CuRobo / MPS workers on GPUs 0..3.
+def _kill_matching_processes(patterns: list[str], sig: int) -> None:
+    """Safely signal processes whose cmdline contains any pattern without killing self."""
+    my_pid = os.getpid()
+    parent_pid = os.getppid()
+    try:
+        out = subprocess.check_output(["ps", "-eo", "pid,args"], text=True)
+    except Exception:
+        return
+    for line in out.splitlines()[1:]:
+        parts = line.strip().split(None, 1)
+        if len(parts) < 2:
+            continue
+        try:
+            pid = int(parts[0])
+        except ValueError:
+            continue
+        if pid in (my_pid, parent_pid):
+            continue
+        cmdline = parts[1]
+        if any(pat in cmdline for pat in patterns):
+            try:
+                os.kill(pid, sig)
+            except ProcessLookupError:
+                pass
+            except PermissionError:
+                pass
 
-    Never touches SGLang running on GPUs 4..7.
+
+def teardown_simpool(
+    pid_file: Path | None = None,
+    *,
+    sim_gpus: tuple[int, ...] = (0, 1, 2, 3),
+) -> None:
+    """Cleanly stop serve.py and all simulator / perception / reward / MPS workers on ``sim_gpus``.
+
+    Never touches SGLang running on ``sglang_gpus``.
     """
-    log("Tearing down SimPool on GPUs 0..3 (preserving SGLang on GPUs 4..7)...")
+    log(f"Tearing down SimPool on GPUs {list(sim_gpus)} (preserving SGLang)...")
     if pid_file is not None and pid_file.is_file():
         try:
             pid = int(pid_file.read_text().strip())
@@ -187,26 +339,31 @@ def teardown_simpool(pid_file: Path | None = None) -> None:
             pass
         pid_file.unlink(missing_ok=True)
 
-    # Terminate any lingering simulator / perception worker processes from /dev/shm/rpent_eval
+    stage_str = str(STAGE)
     patterns = [
-        "/dev/shm/rpent_eval/repos/RPent/tools/rl/serve.py",
-        "/dev/shm/rpent_eval/envs/sam3/bin/python",
-        "/dev/shm/rpent_eval/envs/libero/bin/python",
-        "/dev/shm/rpent_eval/envs/robotwin/bin/python",
-        "/dev/shm/rpent_eval/envs/robolab/bin/python",
-        "/dev/shm/rpent_eval/envs/robodojo/bin/python",
+        f"{stage_str}/repos/RPent/tools/rl/serve.py",
+        f"{stage_str}/envs/sam3/bin/python",
+        f"{stage_str}/envs/libero/bin/python",
+        f"{stage_str}/envs/metaworld/bin/python",
+        f"{stage_str}/envs/maniskill/bin/python",
+        f"{stage_str}/envs/robopaint/bin/python",
+        f"{stage_str}/envs/robopaint-reward/bin/python",
+        f"{stage_str}/envs/robotwin/bin/python",
+        f"{stage_str}/envs/robolab/bin/python",
+        f"{stage_str}/envs/robodojo/bin/python",
         "robots.rl.pool.worker",
         "robots.rl.pool.server",
         "curobo_server",
         "sam3_server",
+        "robopaint_reward_server",
+        "AgentArk.x86_64",
     ]
-    for sig in ("-TERM", "-KILL"):
-        for pat in patterns:
-            subprocess.run(["pkill", sig, "-f", pat], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        _kill_matching_processes(patterns, sig)
         time.sleep(2.5)
 
-    # Stop any CUDA MPS daemons on GPUs 0..2 (never touch GPUs 4..7)
-    for g in (0, 1, 2, 3):
+    # Stop any CUDA MPS daemons on sim_gpus only
+    for g in sim_gpus:
         mps_pipe = Path(f"/tmp/nvidia-mps-gpu{g}")
         if mps_pipe.exists():
             env = {**os.environ, "CUDA_MPS_PIPE_DIRECTORY": str(mps_pipe)}
@@ -219,12 +376,7 @@ def teardown_simpool(pid_file: Path | None = None) -> None:
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
-    subprocess.run(
-        ["pkill", "-KILL", "-f", "nvidia-cuda-mps"],
-        check=False,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
+    _kill_matching_processes(["nvidia-cuda-mps"], signal.SIGKILL)
 
     # Clear stale Isaac / Carbonite POSIX semaphores
     subprocess.run(
@@ -233,17 +385,19 @@ def teardown_simpool(pid_file: Path | None = None) -> None:
         check=False,
     )
 
-    # Wait briefly for GPU memory on 0..3 to drain
     for _ in range(15):
-        mem = get_gpu_mem_mib((0, 1, 2, 3))
+        mem = get_gpu_mem_mib(sim_gpus)
         if all(v < 500 for v in mem.values()):
-            log(f"GPUs 0..3 clean: {mem} MiB")
+            log(f"Sim GPUs {list(sim_gpus)} clean: {mem} MiB")
             return
         time.sleep(2.0)
-    log(f"[WARN] Residual VRAM on GPUs 0..3 after teardown: {get_gpu_mem_mib((0, 1, 2, 3))} MiB")
+    log(
+        f"[WARN] Residual VRAM on Sim GPUs {list(sim_gpus)} after teardown: "
+        f"{get_gpu_mem_mib(sim_gpus)} MiB"
+    )
 
 
-def stop_sglang(port: int) -> None:
+def stop_sglang(port: int, *, sglang_gpus: tuple[int, ...] = (4, 5, 6, 7)) -> None:
     pid_file = STAGE / "pids" / f"sglang_{port}.pid"
     if pid_file.is_file():
         try:
@@ -257,21 +411,10 @@ def stop_sglang(port: int) -> None:
         except Exception:
             pass
         pid_file.unlink(missing_ok=True)
-    for sig in ("-TERM", "-KILL"):
-        subprocess.run(
-            ["pkill", sig, "-f", "sglang.launch_server"],
-            check=False,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        subprocess.run(
-            ["pkill", sig, "-f", "sglang::"],
-            check=False,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        _kill_matching_processes(["sglang.launch_server", "sglang::"], sig)
         time.sleep(3.0)
-    log(f"GPUs 4..7 after SGLang stop: {get_gpu_mem_mib((4, 5, 6, 7))} MiB")
+    log(f"SGLang GPUs {list(sglang_gpus)} after stop: {get_gpu_mem_mib(sglang_gpus)} MiB")
 
 
 def ensure_sglang(
@@ -282,19 +425,25 @@ def ensure_sglang(
     use_mtp: str,
     draft_model_path: str,
     sglang_python: Path,
+    sglang_gpus: tuple[int, ...] = (4, 5, 6, 7),
+    context_window: int = 65536,
     restart: bool = False,
 ) -> None:
     models_url = f"http://127.0.0.1:{port}/v1/models"
     ok, payload = http_get_json(models_url, timeout=3.0)
     if ok and not restart:
-        ids = [m.get("id") for m in (payload.get("data") or [])] if isinstance(payload, dict) else []
+        ids = (
+            [m.get("id") for m in (payload.get("data") or [])]
+            if isinstance(payload, dict)
+            else []
+        )
         if served_name in ids:
             log(f"Reusing already-running SGLang on :{port} serving {served_name}")
             return
         log(f"SGLang on :{port} serves {ids} != {served_name}; restarting...")
-        stop_sglang(port)
+        stop_sglang(port, sglang_gpus=sglang_gpus)
     elif restart:
-        stop_sglang(port)
+        stop_sglang(port, sglang_gpus=sglang_gpus)
 
     log_file = STAGE / "logs" / f"sglang_{served_name}_{port}.log"
     pid_file = STAGE / "pids" / f"sglang_{port}.pid"
@@ -304,9 +453,14 @@ def ensure_sglang(
     last_exc: Exception | None = None
     for idx, mtp_mode in enumerate(attempts):
         if idx > 0:
-            log(f"[WARN] SGLang failed with USE_MTP={attempts[idx - 1]}; retrying cleanly with USE_MTP={mtp_mode}...")
-            stop_sglang(port)
+            log(
+                f"[WARN] SGLang failed with USE_MTP={attempts[idx - 1]}; "
+                f"retrying cleanly with USE_MTP={mtp_mode}..."
+            )
+            stop_sglang(port, sglang_gpus=sglang_gpus)
         env = dict(os.environ)
+        env["SGLANG_GPUS"] = ",".join(str(g) for g in sglang_gpus)
+        env["CONTEXT_LENGTH"] = str(context_window)
         env["USE_MTP"] = mtp_mode
         env["DRAFT_MODEL_PATH"] = draft_model_path
         env.setdefault("SGLANG_PYTHON_BIN", str(sglang_python))
@@ -324,7 +478,12 @@ def ensure_sglang(
             check=True,
         )
         try:
-            wait_http_ok([models_url], timeout_s=900.0, label=f"SGLang({served_name},mtp={mtp_mode})", pid_file=pid_file)
+            wait_http_ok(
+                [models_url],
+                timeout_s=900.0,
+                label=f"SGLang({served_name},mtp={mtp_mode})",
+                pid_file=pid_file,
+            )
             return
         except Exception as exc:
             last_exc = exc
@@ -332,33 +491,81 @@ def ensure_sglang(
     raise last_exc
 
 
-def _read_simpool_workers(cfg_path: Path, sim_key: str) -> int | None:
-    try:
-        import yaml  # type: ignore[import-untyped]
+def _materialize_simpool_config(
+    env_name: str,
+    config_dir: Path,
+    sim_gpus: tuple[int, ...],
+) -> tuple[Path, int | None]:
+    import yaml  # type: ignore[import-untyped]
 
-        data = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
-        sim = ((data or {}).get("simulators") or {}).get(sim_key) or {}
-        w = sim.get("workers")
-        return int(w) if w is not None else None
-    except Exception:
-        return None
-
-
-def start_simpool(env_name: str, config_dir: Path = CONFIG_DIR) -> tuple[Path, int | None]:
     spec = ENV_SPECS[env_name]
-    cfg_path = config_dir / spec["config"]
-    if not cfg_path.is_file():
-        cfg_path = CONFIG_DIR / spec["config"]
-    cfg_workers = _read_simpool_workers(cfg_path, str(spec["sim_key"]))
+    src_path = config_dir / spec["config"]
+    if not src_path.is_file():
+        src_path = CONFIG_DIR / spec["config"]
+    data = yaml.safe_load(src_path.read_text(encoding="utf-8")) or {}
+    remapped = remap_simpool_config(data, sim_gpus)
+
+    # Allow explicit override of RoboPaint OOD dataset root via env var
+    if env_name == "robopaint":
+        rp_root = os.environ.get("ROBOPAINT_EVAL_DATASET_ROOT")
+        if rp_root:
+            sim_env = (
+                remapped.setdefault("simulators", {})
+                .setdefault("robopaint", {})
+                .setdefault("env", {})
+            )
+            sim_env["ROBOPAINT_DATASET_ROOT"] = rp_root
+
+    sim_cfg = (remapped.get("simulators") or {}).get(str(spec["sim_key"])) or {}
+    cfg_workers = int(sim_cfg["workers"]) if sim_cfg.get("workers") is not None else None
+
+    if sim_gpus == (0, 1, 2, 3) and not (
+        env_name == "robopaint" and os.environ.get("ROBOPAINT_EVAL_DATASET_ROOT")
+    ):
+        return src_path, cfg_workers
+
+    cfg_out_dir = STAGE / "configs"
+    cfg_out_dir.mkdir(parents=True, exist_ok=True)
+    out_path = cfg_out_dir / f"active_{spec['pool_group']}.yaml"
+    out_path.write_text(yaml.safe_dump(remapped, sort_keys=False), encoding="utf-8")
+    return out_path, cfg_workers
+
+
+def start_simpool(
+    env_name: str,
+    *,
+    config_dir: Path = CONFIG_DIR,
+    sim_gpus: tuple[int, ...] = (0, 1, 2, 3),
+) -> tuple[Path, int | None]:
+    spec = ENV_SPECS[env_name]
+    cfg_path, cfg_workers = _materialize_simpool_config(env_name, config_dir, sim_gpus)
+
     log_dir = STAGE / "logs"
     pid_dir = STAGE / "pids"
     log_dir.mkdir(parents=True, exist_ok=True)
     pid_dir.mkdir(parents=True, exist_ok=True)
-    log_file = log_dir / f"serve_{env_name}.log"
-    pid_file = pid_dir / f"serve_{env_name}.pid"
+    if env_name == "robopaint":
+        (STAGE / "tmp_robopaint").mkdir(parents=True, exist_ok=True)
+        xorg_display = 100 + sim_gpus[3]
+        xorg_sock = Path(f"/tmp/.X11-unix/X{xorg_display}")
+        if not xorg_sock.exists():
+            log(
+                f"[WARN] Expected headless Xorg socket {xorg_sock} (DISPLAY=:{xorg_display}) "
+                f"for RoboPaint on GPU {sim_gpus[3]} not found; start Xorg before RoboPaint!"
+            )
+
+    log_file = log_dir / f"serve_{spec['pool_group']}.log"
+    pid_file = pid_dir / f"serve_{spec['pool_group']}.pid"
 
     env = dict(os.environ)
-    for k in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"):
+    for k in (
+        "http_proxy",
+        "https_proxy",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "all_proxy",
+        "ALL_PROXY",
+    ):
         env.pop(k, None)
     env["NO_PROXY"] = "127.0.0.1,localhost"
     env["no_proxy"] = "127.0.0.1,localhost"
@@ -385,9 +592,17 @@ def start_simpool(env_name: str, config_dir: Path = CONFIG_DIR) -> tuple[Path, i
     )
     fh.close()
     pid_file.write_text(f"{proc.pid}\n", encoding="utf-8")
-    log(f"Started SimPool [{env_name}] PID={proc.pid} config={cfg_path} workers={cfg_workers} log={log_file}")
-    wait_http_ok(spec["health_urls"], timeout_s=1800.0, label=f"SimPool({env_name})")
-    log(f"SimPool [{env_name}] VRAM on GPUs 0..3: {get_gpu_mem_mib((0, 1, 2, 3))} MiB")
+    log(
+        f"Started SimPool [{spec['pool_group']}] (for {env_name}) PID={proc.pid} "
+        f"sim_gpus={list(sim_gpus)} config={cfg_path} workers={cfg_workers} log={log_file}"
+    )
+    wait_http_ok(
+        spec["health_urls"],
+        timeout_s=1800.0,
+        label=f"SimPool({spec['pool_group']})",
+        pid_file=pid_file,
+    )
+    log(f"SimPool [{spec['pool_group']}] VRAM on {list(sim_gpus)}: {get_gpu_mem_mib(sim_gpus)} MiB")
     return pid_file, cfg_workers
 
 
@@ -395,7 +610,7 @@ def count_completed(out_dir: Path) -> int:
     ep_root = out_dir / "episodes"
     if not ep_root.is_dir():
         return 0
-    return sum(1 for p in ep_root.glob("*/trajectory.json"))
+    return sum(1 for _ in ep_root.glob("*/trajectory.json"))
 
 
 def run_rollout_env(
@@ -410,6 +625,8 @@ def run_rollout_env(
     worker_cap: int | None = None,
     seed: int | None = None,
     limit: int | None = None,
+    context_window: int = 65536,
+    compaction_max_tokens: int = 48000,
     keep_messages: int = 6,
     keep_recent_images: int = 2,
     keep_recent_thinking: int = 2,
@@ -422,7 +639,12 @@ def run_rollout_env(
     bench_jsonl = BENCH_DIR / spec["benchmark"]
     assert bench_jsonl.is_file(), f"Missing benchmark file: {bench_jsonl}"
     target = limit if limit is not None else int(spec["expected"])
-    concurrency = concurrency_override if concurrency_override is not None else int(spec["concurrency"])
+    min_valid = limit if limit is not None else int(spec.get("min_valid", target))
+    concurrency = (
+        concurrency_override
+        if concurrency_override is not None
+        else int(spec["concurrency"])
+    )
     if worker_cap is not None and worker_cap > 0:
         concurrency = min(concurrency, worker_cap)
     if limit is not None:
@@ -432,14 +654,20 @@ def run_rollout_env(
     output_dir.mkdir(parents=True, exist_ok=True)
     log_path = output_dir / "rollout.log"
 
-    # Build clean env using SGLang venv (has Qwen3.8 transformers + httpx + pydantic)
     venv_root = sglang_python.parent.parent
     nv_lib_dirs: list[str] = []
     for nv_root in sorted(venv_root.glob("lib/python*/site-packages/nvidia")):
         nv_lib_dirs.extend(str(p) for p in sorted(nv_root.glob("*/lib")))
     nv_libs = ":".join(nv_lib_dirs)
     env = dict(os.environ)
-    for k in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"):
+    for k in (
+        "http_proxy",
+        "https_proxy",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "all_proxy",
+        "ALL_PROXY",
+    ):
         env.pop(k, None)
     env["NO_PROXY"] = "127.0.0.1,localhost"
     env["no_proxy"] = "127.0.0.1,localhost"
@@ -451,8 +679,8 @@ def run_rollout_env(
 
     for sweep in range(1, max_sweeps + 1):
         done_before = count_completed(output_dir)
-        if done_before >= target:
-            log(f"[{env_name}] Already complete ({done_before}/{target}); skipping rollout.")
+        if done_before >= min_valid:
+            log(f"[{env_name}] Already complete ({done_before}/{target}, min_valid={min_valid}); skipping rollout.")
             return done_before
 
         cmd = [
@@ -485,7 +713,7 @@ def run_rollout_env(
             "--max-tokens",
             "8192",
             "--context-window",
-            "65536",
+            str(context_window),
             "--max-actions-per-call",
             "4",
             "--max-parallel-read-calls",
@@ -495,7 +723,7 @@ def run_rollout_env(
             "--context-management",
             "dynamic",
             "--compaction-max-tokens",
-            "48000",
+            str(compaction_max_tokens),
             "--keep-messages",
             str(keep_messages),
             "--keep-recent-images",
@@ -523,13 +751,20 @@ def run_rollout_env(
         )
         t0 = time.monotonic()
         with log_path.open("ab") as fh:
-            fh.write(f"\n=== SWEEP {sweep} started at {time.strftime('%Y-%m-%d %H:%M:%S')} ===\n".encode())
+            fh.write(
+                f"\n=== SWEEP {sweep} started at {time.strftime('%Y-%m-%d %H:%M:%S')} ===\n".encode()
+            )
             fh.flush()
-            rc = subprocess.run(cmd, env=env, stdout=fh, stderr=subprocess.STDOUT, check=False).returncode
+            rc = subprocess.run(
+                cmd, env=env, stdout=fh, stderr=subprocess.STDOUT, check=False
+            ).returncode
         dt = time.monotonic() - t0
         done_after = count_completed(output_dir)
-        log(f"[{env_name}] Sweep {sweep} exited rc={rc} in {dt:.1f}s -> {done_after}/{target} completed")
-        if done_after >= target:
+        log(
+            f"[{env_name}] Sweep {sweep} exited rc={rc} in {dt:.1f}s -> "
+            f"{done_after}/{target} completed"
+        )
+        if done_after >= min_valid:
             return done_after
         if done_after == done_before and sweep >= 2:
             log(f"[WARN] [{env_name}] No progress on sweep {sweep}; stopping retries.")
@@ -540,10 +775,30 @@ def run_rollout_env(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--model-tag", required=True, help="Output directory tag (e.g. qwen3.8_27b_base, stage1_step80)")
-    parser.add_argument("--model-path", type=Path, required=True, help="HF model checkpoint directory")
-    parser.add_argument("--served-name", default=None, help="SGLang served model name (defaults to --model-tag)")
+    parser.add_argument(
+        "--model-tag",
+        required=True,
+        help="Output directory tag (e.g. qwen3.8_27b_base, stage1_step65, stage2_step120)",
+    )
+    parser.add_argument(
+        "--model-path", type=Path, required=True, help="HF model checkpoint directory"
+    )
+    parser.add_argument(
+        "--served-name",
+        default=None,
+        help="SGLang served model name (defaults to --model-tag)",
+    )
     parser.add_argument("--sglang-port", type=int, default=30000)
+    parser.add_argument(
+        "--sglang-gpus",
+        default=os.environ.get("SGLANG_GPUS", "4,5,6,7"),
+        help="4 comma-separated GPU indices for SGLang TP=4 (default: 4,5,6,7)",
+    )
+    parser.add_argument(
+        "--sim-gpus",
+        default=os.environ.get("SIM_GPUS", "0,1,2,3"),
+        help="4 comma-separated healthy GPU indices for SimPools [isaac0,isaac1,isaac2,sam3/xorg] (default: 0,1,2,3)",
+    )
     parser.add_argument("--use-mtp", choices=("auto", "on", "off"), default="auto")
     parser.add_argument(
         "--draft-model-path",
@@ -551,7 +806,9 @@ def main() -> None:
         help="Optional draft model path for NEXTN MTP when checkpoint has mtp_num_hidden_layers=0",
     )
     parser.add_argument("--restart-sglang", action="store_true")
-    parser.add_argument("--envs", nargs="+", default=list(DEFAULT_ENV_ORDER), choices=DEFAULT_ENV_ORDER)
+    parser.add_argument(
+        "--envs", nargs="+", default=list(DEFAULT_ENV_ORDER), choices=DEFAULT_ENV_ORDER
+    )
     parser.add_argument("--output-root", type=Path, default=DEFAULT_OUTPUT_ROOT)
     parser.add_argument(
         "--tokenizer",
@@ -563,7 +820,7 @@ def main() -> None:
         "--sglang-python",
         type=Path,
         default=SGLANG_VENV_PY,
-        help="Python executable with SGLang / transformers installed (defaults to $RPENT_SGLANG_PYTHON or sys.executable)",
+        help="Python executable with SGLang / transformers installed",
     )
     parser.add_argument(
         "--config-dir",
@@ -571,9 +828,25 @@ def main() -> None:
         default=CONFIG_DIR,
         help="Directory containing simpool_<env>.yaml overrides (defaults to eval/configs)",
     )
-    parser.add_argument("--seed", type=int, default=None, help="Optional sampling seed forwarded to rollout.py")
-    parser.add_argument("--limit", type=int, default=None, help="Optional per-env episode limit (e.g. 2 for smoke)")
+    parser.add_argument(
+        "--seed", type=int, default=None, help="Optional sampling seed forwarded to rollout.py"
+    )
+    parser.add_argument(
+        "--limit", type=int, default=None, help="Optional per-env episode limit (e.g. 2 for smoke)"
+    )
     parser.add_argument("--concurrency", type=int, default=None, help="Optional concurrency override")
+    parser.add_argument(
+        "--context-window",
+        type=int,
+        default=65536,
+        help="SGLang & rollout context window (default: 65536)",
+    )
+    parser.add_argument(
+        "--compaction-max-tokens",
+        type=int,
+        default=48000,
+        help="Dynamic compaction token threshold (default: 48000)",
+    )
     parser.add_argument(
         "--keep-messages",
         type=int,
@@ -610,8 +883,17 @@ def main() -> None:
         default=1,
         help="Max parallel readonly calls per turn forwarded to rollout.py (default: 1)",
     )
-    parser.add_argument("--keep-simpool", action="store_true", help="Do not tear down last SimPool on exit")
+    parser.add_argument(
+        "--keep-simpool", action="store_true", help="Do not tear down last SimPool on exit"
+    )
     args = parser.parse_args()
+
+    sglang_gpus = parse_gpu_list(args.sglang_gpus)
+    sim_gpus = parse_gpu_list(args.sim_gpus)
+    if set(sglang_gpus) & set(sim_gpus):
+        raise ValueError(
+            f"--sglang-gpus {sglang_gpus} and --sim-gpus {sim_gpus} must be disjoint!"
+        )
 
     tokenizer_dir = args.tokenizer if args.tokenizer is not None else args.model_path
     draft_model_path = args.draft_model_path or str(tokenizer_dir)
@@ -620,7 +902,11 @@ def main() -> None:
     run_root = args.output_root / args.model_tag
     run_root.mkdir(parents=True, exist_ok=True)
 
-    log(f"=== Tier-1 Eval Start: model={args.model_tag} ({args.model_path}) envs={args.envs} limit={args.limit} ===")
+    log(
+        f"=== 9-Env Sim Eval Start: model={args.model_tag} ({args.model_path}) "
+        f"sglang_gpus={list(sglang_gpus)} sim_gpus={list(sim_gpus)} "
+        f"envs={args.envs} limit={args.limit} ==="
+    )
     ensure_sglang(
         model_path=args.model_path,
         served_name=served_name,
@@ -628,19 +914,41 @@ def main() -> None:
         use_mtp=args.use_mtp,
         draft_model_path=draft_model_path,
         sglang_python=args.sglang_python,
+        sglang_gpus=sglang_gpus,
+        context_window=args.context_window,
         restart=args.restart_sglang,
     )
 
-    for env_name in args.envs:
-        out_dir = run_root / env_name
-        target = args.limit if args.limit is not None else int(ENV_SPECS[env_name]["expected"])
-        if count_completed(out_dir) >= target:
-            log(f"[{env_name}] Already complete ({count_completed(out_dir)}/{target}); skipping SimPool startup.")
-            continue
+    active_pool_group: str | None = None
+    active_pid_file: Path | None = None
+    active_workers: int | None = None
 
-        teardown_simpool()
-        pid_file, cfg_workers = start_simpool(env_name, config_dir=args.config_dir)
-        try:
+    try:
+        for idx, env_name in enumerate(args.envs):
+            spec = ENV_SPECS[env_name]
+            out_dir = run_root / env_name
+            target = args.limit if args.limit is not None else int(spec["expected"])
+            min_valid = args.limit if args.limit is not None else int(spec.get("min_valid", target))
+            if count_completed(out_dir) >= min_valid:
+                log(
+                    f"[{env_name}] Already complete ({count_completed(out_dir)}/{target}); "
+                    f"skipping SimPool startup."
+                )
+                continue
+
+            pool_group = str(spec["pool_group"])
+            if active_pool_group != pool_group:
+                if active_pool_group is not None or active_pid_file is not None:
+                    teardown_simpool(active_pid_file, sim_gpus=sim_gpus)
+                else:
+                    teardown_simpool(sim_gpus=sim_gpus)
+                active_pid_file, active_workers = start_simpool(
+                    env_name, config_dir=args.config_dir, sim_gpus=sim_gpus
+                )
+                active_pool_group = pool_group
+            else:
+                log(f"[{env_name}] Reusing already-running SimPool [{pool_group}].")
+
             done = run_rollout_env(
                 env_name=env_name,
                 model_url=model_url,
@@ -649,9 +957,11 @@ def main() -> None:
                 tokenizer_dir=tokenizer_dir,
                 sglang_python=args.sglang_python,
                 concurrency_override=args.concurrency,
-                worker_cap=cfg_workers,
+                worker_cap=active_workers,
                 seed=args.seed,
                 limit=args.limit,
+                context_window=args.context_window,
+                compaction_max_tokens=args.compaction_max_tokens,
                 keep_messages=args.keep_messages,
                 keep_recent_images=args.keep_recent_images,
                 keep_recent_thinking=args.keep_recent_thinking,
@@ -660,7 +970,6 @@ def main() -> None:
                 max_parallel_read_calls=args.max_parallel_read_calls,
             )
             log(f"[{env_name}] Finished: {done}/{target}")
-            # Run per-env summary right after completion
             sum_cmd = [
                 str(args.sglang_python),
                 str(SCRIPTS_DIR / "summarize_eval.py"),
@@ -676,12 +985,29 @@ def main() -> None:
                 str(out_dir / "eval_summary.md"),
             ]
             subprocess.run(sum_cmd, check=False)
-        finally:
-            if not args.keep_simpool:
-                teardown_simpool(pid_file)
 
-    # Full model summary across all requested envs
-    log(f"=== Generating combined summary for {args.model_tag} ===")
+            # Tear down immediately unless the next pending env shares this pool_group
+            next_shares_pool = False
+            for nxt in args.envs[idx + 1 :]:
+                nxt_spec = ENV_SPECS[nxt]
+                nxt_min = (
+                    args.limit
+                    if args.limit is not None
+                    else int(nxt_spec.get("min_valid", nxt_spec["expected"]))
+                )
+                if count_completed(run_root / nxt) < nxt_min:
+                    next_shares_pool = str(nxt_spec["pool_group"]) == pool_group
+                    break
+            if not next_shares_pool and not args.keep_simpool:
+                teardown_simpool(active_pid_file, sim_gpus=sim_gpus)
+                active_pool_group = None
+                active_pid_file = None
+                active_workers = None
+    finally:
+        if not args.keep_simpool and active_pid_file is not None:
+            teardown_simpool(active_pid_file, sim_gpus=sim_gpus)
+
+    log(f"=== Generating combined 9-env summary for {args.model_tag} ===")
     subprocess.run(
         [
             str(args.sglang_python),
@@ -699,7 +1025,7 @@ def main() -> None:
         ],
         check=False,
     )
-    log(f"=== Tier-1 Eval Complete: {args.model_tag} -> {run_root} ===")
+    log(f"=== 9-Env Sim Eval Complete: {args.model_tag} -> {run_root} ===")
 
 
 if __name__ == "__main__":

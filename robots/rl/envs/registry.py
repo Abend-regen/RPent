@@ -289,6 +289,7 @@ class MetaWorldBackend(WorkerBackend):
         seed = int(
             task.get("seed", task.get("task_index", task.get("init_state_id", 0)))
         )
+        mt1_seed = int(task.get("mt1_seed", 0))
         quality = getattr(host, "render_quality", "fast")
         cache_key = (task_name, quality)
 
@@ -299,6 +300,7 @@ class MetaWorldBackend(WorkerBackend):
                 seed,
                 max_episode_steps=max_episode_steps,
                 task_language=task.get("task_language"),
+                mt1_seed=mt1_seed,
             )
             return env
         if cached is not None:
@@ -313,6 +315,7 @@ class MetaWorldBackend(WorkerBackend):
             max_episode_steps=max_episode_steps,
             task_language=task.get("task_language"),
             render_quality=quality,
+            mt1_seed=mt1_seed,
         )
         host._cached_metaworld = (cache_key, env)
         return env

@@ -110,39 +110,42 @@ def _resolve_render_quality(render_quality: str | None) -> str:
     return value
 
 
-@lru_cache(maxsize=64)
-def _cached_mt1(task_name: str):
+@lru_cache(maxsize=256)
+def _cached_mt1(task_name: str, mt1_seed: int = 0):
     import metaworld
 
-    return metaworld.MT1(task_name, seed=0)
+    return metaworld.MT1(task_name, seed=int(mt1_seed))
 
 
 def _digest(values):
     return hashlib.sha256(np.asarray(values, dtype="<f8").tobytes()).hexdigest()
 
 
-def _reset_native_env(env, task, index: int) -> dict:
+def _reset_native_env(env, task, index: int, *, mt1_seed: int = 0) -> dict:
     """Apply ``task`` + ``index`` seed to an existing MetaWorld env and return replay hashes."""
     env.set_task(task)
     env.seed(index)
     env.reset(seed=index)
-    return {
+    info = {
         "task_index": index,
         "rand_vec_sha256": _digest(pickle.loads(task.data)["rand_vec"]),
         "init_qpos_sha256": _digest(env.data.qpos),
     }
+    if int(mt1_seed) != 0:
+        info["mt1_seed"] = int(mt1_seed)
+    return info
 
 
-def initial_scene(task_name: str, index: int, benchmark=None):
+def initial_scene(task_name: str, index: int, benchmark=None, *, mt1_seed: int = 0):
     """Reset the selected MT1 task and return its native environment and replay hashes."""
     if type(index) is not int or not 0 <= index < 50:
         raise ValueError("MetaWorld task index must be in [0, 49]")
     if benchmark is None:
-        benchmark = _cached_mt1(task_name)
+        benchmark = _cached_mt1(task_name, int(mt1_seed))
     task = benchmark.train_tasks[index]
     env = benchmark.train_classes[task_name]()
     try:
-        identity = _reset_native_env(env, task, index)
+        identity = _reset_native_env(env, task, index, mt1_seed=int(mt1_seed))
         if env.curr_path_length != 0 or env.max_path_length != NATIVE_HORIZON:
             raise RuntimeError("Unexpected MetaWorld native step budget")
         return env, identity
@@ -161,6 +164,7 @@ class Scene:
         max_episode_steps=10000,
         *,
         render_quality: str | None = None,
+        mt1_seed: int = 0,
     ):
         import mujoco
 
@@ -171,7 +175,10 @@ class Scene:
         self.render_quality = _resolve_render_quality(render_quality)
         self.image_size = FAST_SIZE if self.render_quality == "fast" else SIZE
         self.max_episode_steps = limit
-        self.env, self.identity = initial_scene(self.task_name, index)
+        self.mt1_seed = int(mt1_seed)
+        self.env, self.identity = initial_scene(
+            self.task_name, index, mt1_seed=self.mt1_seed
+        )
         self.env.max_path_length = self.max_episode_steps
         self.model, self.data = self.env.model, self.env.data
         self._configure_model()
@@ -192,7 +199,13 @@ class Scene:
             self.model.vis.quality.offsamples = 0
             self.model.vis.quality.shadowsize = 512
 
-    def reset_episode(self, index: int, max_episode_steps: int = 10000) -> None:
+    def reset_episode(
+        self,
+        index: int,
+        max_episode_steps: int = 10000,
+        *,
+        mt1_seed: int = 0,
+    ) -> None:
         """Reset this same-task scene to a new task index while reusing its EGL Renderer."""
         import mujoco
 
@@ -202,10 +215,13 @@ class Scene:
         if limit < 1:
             raise ValueError("max_episode_steps must be positive")
         self.max_episode_steps = limit
+        self.mt1_seed = int(mt1_seed)
         self.env.max_path_length = NATIVE_HORIZON
-        benchmark = _cached_mt1(self.task_name)
+        benchmark = _cached_mt1(self.task_name, self.mt1_seed)
         task = benchmark.train_tasks[index]
-        self.identity = _reset_native_env(self.env, task, index)
+        self.identity = _reset_native_env(
+            self.env, task, index, mt1_seed=self.mt1_seed
+        )
         self.env.max_path_length = self.max_episode_steps
         self.model, self.data = self.env.model, self.env.data
         self._configure_model()
@@ -463,6 +479,7 @@ class LocalMetaWorldEnv:
         task_language=None,
         *,
         render_quality: str | None = None,
+        mt1_seed: int = 0,
     ):
         self.task_name = str(task_name)
         self.task_language = task_language or TASK_DESCRIPTIONS[task_name]
@@ -471,19 +488,27 @@ class LocalMetaWorldEnv:
             index,
             max_episode_steps,
             render_quality=render_quality,
+            mt1_seed=mt1_seed,
         )
         self.identity = self.scene.identity
         self.last_info = {**self.identity, "init_state_id": index}
 
     def reset_episode(
-        self, index: int, max_episode_steps: int = 10000, task_language: str | None = None
+        self,
+        index: int,
+        max_episode_steps: int = 10000,
+        task_language: str | None = None,
+        *,
+        mt1_seed: int = 0,
     ) -> None:
         """Reset this same-task host to a new initial state without recreating MuJoCo."""
         if task_language is not None:
             self.task_language = task_language
         else:
             self.task_language = TASK_DESCRIPTIONS[self.task_name]
-        self.scene.reset_episode(index, max_episode_steps=max_episode_steps)
+        self.scene.reset_episode(
+            index, max_episode_steps=max_episode_steps, mt1_seed=mt1_seed
+        )
         self.identity = self.scene.identity
         self.last_info = {**self.identity, "init_state_id": index}
 
