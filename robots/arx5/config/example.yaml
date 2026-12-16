@@ -1,4 +1,6 @@
 # Copy this file and replace the blank calibration values before use.
+# Dedicated RGB-D service on the same host as the arms.
+camera_endpoint: http://127.0.0.1:59296
 arms:
   left:
     endpoint: http://127.0.0.1:55283

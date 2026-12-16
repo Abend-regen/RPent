@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import time
+import zlib
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 from typing import TYPE_CHECKING
@@ -25,6 +26,9 @@ from uuid import uuid4
 import numpy as np
 
 from robots.arx5.observation import CAMERAS, compress_pixels
+from rpent.utils.logging import get_logger
+
+logger = get_logger("arx5.cameras")
 
 if TYPE_CHECKING:
     from rlinf.robotics.parts.cameras import RealSenseCamera
@@ -61,6 +65,7 @@ def capture_observation(
     read_poses: Callable[[], dict],
     *,
     after_s: float | None = None,
+    previous: dict[str, tuple[int, int]] | None = None,
 ) -> dict:
     """Refresh both arms, then collect recent RGB-D frames on the same edge host."""
     import pyrealsense2 as rs
@@ -74,14 +79,49 @@ def capture_observation(
         period = max(1 / camera.camera_info.fps for camera in cameras.values())
         if elapsed < period:
             time.sleep(period - elapsed)
+    # RLinf timestamps the combined array. A new colour frame can still
+    # arrive with exactly the same depth, so check both streams separately.
     poses = read_poses()
-    views = {}
+    readings = {}
     for name, camera in cameras.items():
         # RLinf measures cache age from host capture, including for queued frames.
         max_age = 0.5
         if after_s is not None:
             max_age = min(max_age, time.monotonic() - after_s)
         reading = camera.get_observation(timeout=0.5, max_age=max_age)
+        if previous is not None:
+            prior = previous.get(name)
+            for attempt in range(2):
+                rgb = zlib.crc32(np.ascontiguousarray(reading["frame"]))
+                depth = zlib.crc32(np.ascontiguousarray(reading["depth"]))
+                if (
+                    after_s is None
+                    or prior is None
+                    or (rgb != prior[0] and depth != prior[1])
+                ):
+                    break
+                logger.warning(
+                    "%s repeated RGB=%s depth=%s attempt=%d",
+                    name,
+                    rgb == prior[0],
+                    depth == prior[1],
+                    attempt + 1,
+                )
+                if attempt:
+                    if rgb == prior[0]:
+                        raise RuntimeError(f"{name}: no new RGB after resampling")
+                    # Keep the current colour for inspection but never project old depth.
+                    reading = {**reading, "depth": np.zeros_like(reading["depth"])}
+                    break
+                period = 1 / camera.camera_info.fps
+                time.sleep(period)
+                reading = camera.get_observation(timeout=0.5, max_age=period)
+            previous[name] = (rgb, depth)
+        readings[name] = reading
+
+    views = {}
+    for name, reading in readings.items():
+        camera = cameras[name]
         intr = (
             camera.profile.get_stream(rs.stream.color)
             .as_video_stream_profile()
