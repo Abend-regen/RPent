@@ -230,46 +230,10 @@ done
 
 # 6. Optionally start headless Xorg ONLY on the designated non-Isaac GPU (ROBOPAINT_XORG_GPU)
 if [ -n "${ROBOPAINT_XORG_GPU:-}" ]; then
-  GPU_ID="$ROBOPAINT_XORG_GPU"
-  DISP=$((100 + GPU_ID))
-  if [ ! -S "/tmp/.X11-unix/X${DISP}" ]; then
-    if [ ! -x /usr/lib/xorg/Xorg ] && [ -d "$ROOT/assets/debs/xorg" ]; then
-      DEBIAN_FRONTEND=noninteractive dpkg -i "$ROOT/assets/debs/xorg/"*.deb >/dev/null 2>&1 || true
-    fi
-    BUS_HEX=$(nvidia-smi --query-gpu=pci.bus_id --format=csv,noheader -i "$GPU_ID" | tr -d ' ')
-    # Convert 00000000:BB:DD.F -> PCI:dec(BB):dec(DD):dec(F)
-    BUS_PCI=$(python3 -c "
-b = '$BUS_HEX'.split(':')
-bus = int(b[-2], 16)
-dev, fn = b[-1].split('.')
-print(f'PCI:{bus}:{int(dev, 16)}:{int(fn)}')
-")
-    XORG_CONF="/tmp/xorg-eval-gpu${GPU_ID}.conf"
-    cat > "$XORG_CONF" <<XEOF
-Section "Device"
-    Identifier "Device${GPU_ID}"
-    Driver "nvidia"
-    BusID "${BUS_PCI}"
-    Option "Interactive" "0"
-    Option "AllowEmptyInitialConfiguration" "True"
-    Option "UseDisplayDevice" "None"
-EndSection
-Section "Screen"
-    Identifier "Screen${GPU_ID}"
-    Device "Device${GPU_ID}"
-    DefaultDepth 24
-    SubSection "Display"
-        Depth 24
-        Virtual 1280 720
-    EndSubSection
-EndSection
-XEOF
-    setsid nohup /usr/lib/xorg/Xorg ":${DISP}" -config "$XORG_CONF" -noreset -nolisten tcp -logfile "/tmp/xorg-eval-gpu${GPU_ID}.log" </dev/null >/dev/null 2>&1 &
-    sleep 2
-    echo "[$(date '+%H:%M:%S')] Started headless Xorg :${DISP} on GPU ${GPU_ID} (${BUS_PCI}, Interactive=0)"
-  else
-    echo "[$(date '+%H:%M:%S')] Reusing existing headless Xorg :${DISP} on GPU ${GPU_ID}"
+  if [ ! -x /usr/lib/xorg/Xorg ] && [ -d "$ROOT/assets/debs/xorg" ]; then
+    DEBIAN_FRONTEND=noninteractive dpkg -i "$ROOT/assets/debs/xorg/"*.deb >/dev/null 2>&1 || true
   fi
+  bash "$STAGE/repos/RPent/tools/rl/start_headless_xorg.sh" start "$ROBOPAINT_XORG_GPU" 100
 fi
 
 echo "[$(date '+%H:%M:%S')] 9-Env eval staging complete!"
