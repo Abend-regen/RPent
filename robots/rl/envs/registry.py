@@ -506,13 +506,33 @@ class RoboDojoBackend(WorkerBackend):
         del env
         init_state_id = task.get("init_state_id")
         if init_state_id is None:
-            init_state_id = int(task.get("layout", task.get("seed", 0)))
+            if task.get("random"):
+                init_state_id = int(task.get("seed", 0))
+            else:
+                init_state_id = int(task.get("layout", task.get("seed", 0)))
         return init_state_id
 
 
 class RoboLabBackend(WorkerBackend):
     needs_scratch_dir: bool = True
     supports_multi_slot: bool = True
+
+    def __init__(self) -> None:
+        self._runtime: Any = None
+
+    @property
+    def retained_case(self) -> str | None:
+        return (
+            getattr(self._runtime, "retained_case", None)
+            if self._runtime is not None
+            else None
+        )
+
+    def evict_idle(self) -> None:
+        if self._runtime is not None:
+            evict_fn = getattr(self._runtime, "evict_idle", None)
+            if callable(evict_fn):
+                evict_fn()
 
     def start(self, host: Any, *, scratch_dir: Path | None = None) -> None:
         import inspect
@@ -532,7 +552,9 @@ class RoboLabBackend(WorkerBackend):
             kwargs["render_quality"] = getattr(host, "render_quality", "fast")
         if accepts_var_kw or "slots_per_worker" in params:
             kwargs["slots_per_worker"] = int(getattr(host, "slots_per_worker", 1) or 1)
-        host._robolab_runtime = RoboLabEpisodeRuntime(**kwargs)
+        runtime = RoboLabEpisodeRuntime(**kwargs)
+        host._robolab_runtime = runtime
+        self._runtime = runtime
 
     def open_episode(
         self,
@@ -580,6 +602,7 @@ class RoboLabBackend(WorkerBackend):
             host._robolab_runtime.close_episode()
 
     def shutdown(self, host: Any) -> None:
+        self._runtime = None
         if host._robolab_runtime is not None:
             host._robolab_runtime.close()
             host._robolab_runtime = None
@@ -590,6 +613,23 @@ class RoboLabBackend(WorkerBackend):
         if init_state_id is None:
             init_state_id = int(task["seed"])
         return init_state_id
+
+
+class RealArxBackend(WorkerBackend):
+    """Keep hardware out of simulator workers."""
+
+    def open_episode(
+        self,
+        host: Any,
+        task: dict[str, Any],
+        max_episode_steps: int,
+        *,
+        record_artifacts: bool = False,
+        output_dir: str | None = None,
+    ) -> Any:
+        raise RuntimeError(
+            "Use tools/rl/run_real_arx.py with an operator-owned ARX5 station"
+        )
 
 
 class RealFrankaBackend(WorkerBackend):
@@ -758,6 +798,7 @@ class RoboUniverseBackend(WorkerBackend):
         return {
             "joint_target_ticks": task.get("joint_target_ticks", 1),
             "confirm_finish": task.get("confirm_finish", False),
+            "require_rgbd_cartesian": bool(task.get("require_rgbd_cartesian", False)),
         }
 
     def extract_init_state_id(self, task: dict[str, Any], env: Any) -> int:
@@ -820,7 +861,11 @@ def register_env(spec: EnvSpec) -> EnvSpec:
 
 
 def default_max_turns(environment: str) -> int:
-    """Return the default max turns for ``environment`` (60 for RoboDojo, 40 others)."""
+    """Return the default max turns for ``environment``.
+
+    Aligned with online RL ``async_base.yaml``: 80 for RoboPaint, 60 for
+    RoboDojo, 50 for RoboUniverse and RealDualFranka, 40 for all others.
+    """
     return int(DEFAULT_MAX_TURNS.get(environment, 40))
 
 
@@ -912,7 +957,7 @@ for _spec in (
         resize_policy="always",
         action_kind="single_arm",
         gpu_mode="cuda",
-        default_vram_policy_gb=(6.0, 3.0),
+        default_vram_policy_gb=(4.5, 3.5),
         primitives_module="robots.rl.envs.robolab",
         primitives_cls_name="RoboLabRLPrimitives",
         backend_cls=RoboLabBackend,
@@ -937,12 +982,38 @@ for _spec in (
         resize_policy="always",
         action_kind="dynamic",
         gpu_mode="cuda",
-        default_vram_policy_gb=(10.0, 8.0),
+        default_vram_policy_gb=(4.8, 4.6),
         primitives_module="robots.rl.envs.robouniverse",
         primitives_cls_name="RoboUniverseRLPrimitives",
         backend_cls=RoboUniverseBackend,
+        default_max_turns=50,
         finalize_on_exit=True,
-        custom_system_prompt=True,
+        custom_system_prompt=False,
+    ),
+    EnvSpec(
+        name="real_arx",
+        cameras=("third_person", "wrist"),
+        default_image_size=512,
+        resize_policy="non_native",
+        action_kind="single_arm",
+        gpu_mode="cuda",
+        default_vram_policy_gb=(0.0, 0.0),
+        primitives_module="robots.rl.envs.real_arx",
+        primitives_cls_name="RealArxRLPrimitives",
+        backend_cls=RealArxBackend,
+    ),
+    EnvSpec(
+        name="real_dual_arx",
+        cameras=("overview", "left_wrist", "right_wrist"),
+        default_image_size=512,
+        resize_policy="non_native",
+        action_kind="dual_arm",
+        gpu_mode="cuda",
+        default_vram_policy_gb=(0.0, 0.0),
+        primitives_module="robots.rl.envs.real_arx",
+        primitives_cls_name="RealArxRLPrimitives",
+        default_max_turns=50,
+        backend_cls=RealArxBackend,
     ),
     EnvSpec(
         name="real_franka",
@@ -967,6 +1038,7 @@ for _spec in (
         primitives_module="robots.rl.envs.real_dual_franka",
         primitives_cls_name="RealDualFrankaRLPrimitives",
         backend_cls=RealDualFrankaBackend,
+        default_max_turns=50,
     ),
     EnvSpec(
         name="robopaint",
@@ -979,6 +1051,7 @@ for _spec in (
         primitives_module="robots.rl.envs.robopaint",
         primitives_cls_name="RoboPaintRLPrimitives",
         backend_cls=RoboPaintBackend,
+        default_max_turns=80,
     ),
 ):
     register_env(_spec)

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Read-only health check for Real-Franka RPC, SAM3, VLM SGLang endpoints, and arm joint health.
+# Read-only health check for Ray, SAM3, Real-Franka RPC, VLM SGLang endpoints, and arm joint health.
 # Never moves the physical robot.
 set -euo pipefail
 
@@ -10,11 +10,13 @@ REPO_DIR="${RPENT_REPO_DIR:-$(cd "${SCRIPT_DIR}/../../.." && pwd)}"
 PYTHON_BIN="${RPENT_PYTHON_BIN:-python3}"
 ENV_HOST="${RPENT_ENV_HOST:-127.0.0.1}"
 ENV_PORT="${RPENT_ENV_PORT:-18081}"
+RAY_PORT="${RPENT_RAY_PORT:-6379}"
 SAM3_PORT="${RPENT_SAM3_PORT:-44879}"
+V2_PORT="${RPENT_VLM_V2_PORT:-30122}"
+V2_MODEL="${RPENT_VLM_V2_MODEL:-Qwen3.8-27B-V2-Stage1-Step80}"
 BASE_PORT="${RPENT_VLM_BASE_PORT:-30100}"
-STEP120_PORT="${RPENT_VLM_STEP120_PORT:-30121}"
 
-echo "================ Real-Franka & VLM Service Check ================"
+echo "================ Real-Franka V2 & VLM Service Check ================"
 
 check_tcp() {
   local name="$1" port="$2"
@@ -25,12 +27,13 @@ check_tcp() {
   fi
 }
 
+check_tcp "Ray Head                  " "${RAY_PORT}"
 check_tcp "SAM3 Segmentation Service " "${SAM3_PORT}"
 check_tcp "Franka Hardware RPC Server" "${ENV_PORT}"
 
 echo ""
 echo "--- VLM OpenAI Endpoints (SGLang / SSH Tunnel) ---"
-for item in "${BASE_PORT}:Qwen3.8-27B-Base" "${STEP120_PORT}:Qwen3.8-27B-Step120"; do
+for item in "${V2_PORT}:${V2_MODEL}" "${BASE_PORT}:Qwen3.8-27B-Base"; do
   port="${item%%:*}"
   expected="${item##*:}"
   resp=$(curl -sS --max-time 3 "http://127.0.0.1:${port}/v1/models" 2>/dev/null || true)
@@ -71,4 +74,4 @@ PY
 else
   echo "  [SKIP] env_server on ${ENV_HOST}:${ENV_PORT} is not running"
 fi
-echo "================================================================="
+echo "===================================================================="

@@ -323,6 +323,16 @@ class ActionBatch:
                     reason = partial_reason or result.data.get("error") or "partial"
             if reason is not None:
                 break
+        if results and tk.infrastructure_error is None and not tk._primitives.ended:
+            after_batch = getattr(tk._primitives, "after_action_batch", None)
+            if callable(after_batch):
+                after_batch()
+                if tk.infrastructure_error is not None:
+                    reason = reason or "infrastructure_error"
+                elif tk.solved():
+                    reason = "terminated"
+                elif tk._primitives.ended and reason is None:
+                    reason = "truncated"
         if reason is not None:
             tk.workflow_stats["batch_pauses"] = (
                 tk.workflow_stats.get("batch_pauses", 0) + 1
@@ -366,6 +376,10 @@ class PositionMoveAction(BaseModel):
     action: Literal["move_to"]
     xyz: Vector3 = Field(
         description="Absolute grasp TCP xyz in the selected world frame, metres."
+    )
+    orientation_rpy: None = Field(
+        default=None,
+        description="Fixed wrist orientation; omit or pass null.",
     )
 
 
@@ -507,7 +521,7 @@ def system_prompt(variables: Mapping[str, object] | None = None) -> str:
                 ),
             )
         )
-    if spec.custom_system_prompt:
+    if spec.custom_system_prompt or bool(variables.get("native_joint_actions", False)):
         return spec.load_primitives_cls().render_system_prompt(variables)
     include_cheatsheet = variables.get("include_orientation_cheatsheet")
     if include_cheatsheet is None:
@@ -517,6 +531,20 @@ def system_prompt(variables: Mapping[str, object] | None = None) -> str:
         names.append("orientation_cheatsheet.md")
     names.extend([f"{environment}_general.md", "episode.md"])
     sections = [(prompts / name).read_text().strip() for name in names]
+    raw_max_parallel = variables.get("max_parallel_read_calls")
+    max_parallel_read = (
+        1 if raw_max_parallel is None else max(1, int(raw_max_parallel))  # type: ignore[arg-type]
+    )
+    if max_parallel_read > 1:
+        sections[-1] = sections[-1].replace(
+            "Emit exactly one tool call per reply.",
+            f"Call execute_actions, view_env, or any termination tool alone as the single tool call in a reply. "
+            f"Read-only measurements (segment and back_project) may be batched up to {max_parallel_read} calls "
+            f"in one reply (text-only segment(prompt=...) may query any camera on the current step, while "
+            f"point/pixel/box or historical-step queries require an already-displayed (step, camera) view); any "
+            f"back_project(mask_id=...) in a batch must reference a mask_id returned in an earlier turn—never guess "
+            f"a mask_id in the same turn as segment.",
+        )
     if not variables.get("reasoning", True):
         sections[-1] = sections[-1].replace(
             _REASONING_GUIDANCE,
@@ -616,8 +644,9 @@ def episode_tools(
         _input_schema=schema,
         description=batch.description.replace("1..K", f"1..{max_actions}"),
     )
+    action_owner = primitives_cls if perception is None else perception
     segment = owner.segment
-    if primitives_cls.rgb_only_segmentation:
+    if action_owner.rgb_only_segmentation:
         segment = replace(
             segment,
             description=(
@@ -630,9 +659,6 @@ def episode_tools(
         (owner.view_env, segment, owner.back_project), camera_groups, strict=True
     )
     declarations = [(decl, cameras) for decl, cameras in perception_tools if cameras]
-    action_owner = primitives_cls if perception is None else perception
-    if spec.finalize_on_exit:
-        declarations.append((action_owner.finish, ()))
     publisher = (
         strict_tool if action_owner.native_joint_actions else publish_tool_schema
     )
@@ -871,13 +897,86 @@ class RLToolkit(Toolkit):
         if self.solved() and self._native_success_seconds is None:
             self._native_success_seconds = time.perf_counter() - self._started
         elapsed = time.perf_counter() - started
-        timings = self.workflow_stats.setdefault("tool_seconds_by_name", {})
-        timings[name] = timings.get(name, 0.0) + elapsed
-        if name in {"segment", "back_project"}:
-            self.workflow_stats["perception_seconds"] += elapsed
-        result = self._model_feedback(result)
+        with self._primitives._perception_lock:
+            timings = self.workflow_stats.setdefault("tool_seconds_by_name", {})
+            timings[name] = timings.get(name, 0.0) + elapsed
+            if name in {"segment", "back_project"}:
+                self.workflow_stats["perception_seconds"] += elapsed
+            result = self._model_feedback(result)
         self._count_images(result)
         return result
+
+    def execute_readonly_batch(
+        self, calls: Sequence[tuple[str, dict[str, Any]]]
+    ) -> list[ToolResult]:
+        """Execute 1..K readonly measurement calls (``segment`` / ``back_project``) concurrently."""
+        for name, _ in calls:
+            if name not in {"segment", "back_project"}:
+                raise ValueError(
+                    "execute_readonly_batch only accepts readonly measurement tools"
+                )
+        if not calls:
+            return []
+        if len(calls) == 1:
+            return [self.execute_tool(calls[0][0], calls[0][1])]
+
+        started = time.perf_counter()
+        results: list[ToolResult | None] = [None] * len(calls)
+        valid_items: list[tuple[int, str, dict[str, Any]]] = []
+        native_joints = self._primitives.native_joint_actions
+
+        for idx, (name, input_dict) in enumerate(calls):
+            declaration = self._tools.get(name)
+            if declaration is None:
+                results[idx] = super().execute_tool(name, input_dict)
+                continue
+            try:
+                parameters = declaration.validate_arguments(input_dict)
+                arguments = {
+                    field: getattr(parameters, field)
+                    for field in type(parameters).model_fields
+                }
+                validate_relations(name, arguments)
+                native_args = (
+                    arguments
+                    if native_joints
+                    else CENTIMETERS.payload(arguments, to_model=False)
+                )
+            except (ValueError, TypeError) as exc:
+                hint = argument_hint(
+                    name,
+                    self.environment,
+                    max_actions_per_call=self.max_actions_per_call,
+                )
+                results[idx] = ToolResult(
+                    data={"error": str(exc)},
+                    model_text=(
+                        f"Invalid {name} arguments: {exc}. "
+                        f"{hint} "
+                        "No tool executed; correct the arguments and try again."
+                    ),
+                )
+            else:
+                valid_items.append((idx, name, native_args))
+
+        if valid_items:
+            native_results = self._primitives.execute_readonly_batch_native(valid_items)
+            for idx, res in native_results.items():
+                results[idx] = res
+
+        elapsed = time.perf_counter() - started
+        per_call_elapsed = elapsed / max(1, len(calls))
+        final_results: list[ToolResult] = []
+        with self._primitives._perception_lock:
+            timings = self.workflow_stats.setdefault("tool_seconds_by_name", {})
+            for (name, _), res in zip(calls, results, strict=True):
+                assert res is not None
+                timings[name] = timings.get(name, 0.0) + per_call_elapsed
+                res = self._model_feedback(res)
+                self._count_images(res)
+                final_results.append(res)
+            self.workflow_stats["perception_seconds"] += elapsed
+        return final_results
 
     def _count_images(self, result: ToolResult) -> None:
         with self._images_lock:

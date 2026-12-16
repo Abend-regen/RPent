@@ -37,10 +37,6 @@ robots/rl/server.py  (thin CLI + re-export facade over robots/rl/pool/)
    - `tools/rl/sim_services_5env_h100.example.yaml` — dedicated 8× 80 GB H100 5-Env + 8× SAM3 node (`144` concurrent slots) paired with 6-node 27B Async GRPO.
    - `tools/rl/sim_services_4env_sft_h100.example.yaml` — dedicated 8× 80 GB H100 4-Env + 8× SAM3 SFT collection node (`208` concurrent slots across `libero`, `robotwin`, `robolab`, `metaworld`).
    - `tools/rl/sim_services_48gpu.example.yaml` — multi-node `SimPoolRouter` + sleepable collocated pools layout.
-   - `tools/rl/sim_services_pear80_stage1_5env_h100.example.yaml` — 80-GPU Stage 1 (Steps 1–65) 5-Env PEAR 1-slot + CUDA MPS template (`556` workers/node = `1,112` slots across 2×8×H100 env nodes).
-   - `tools/rl/sim_services_pear80_stage2_7env_h100.example.yaml` — 80-GPU Stage 2 (Steps 66–120) 7-Env PEAR 1-slot + CUDA MPS template (`444` workers/node = `888` slots across 2×8×H100 env nodes).
-   - `tools/rl/sim_services_pear80_stage3_7env_sim2real_h100.example.yaml` — 80-GPU Stage 3 (Steps 121–200) Sim2Real 7-Env PEAR 1-slot + CUDA MPS template (`444` workers/node = `888` slots, `RPENT_SIM2REAL_CONFIG=stage3`, `robolab` shoulder randomization, `robopaint` Sim2Real isolation).
-   - `tools/rl/sim_routers_pear80_7env.example.yaml` — compute-head 7-Env `SimPoolRouter` template aggregating 2 dedicated 8×H100 simulator nodes on ports `28561–28567`.
 2. **Full-concurrency warm worker pools with crash detection & retry**:
    Each `SimPoolManager` pre-warms `workers` processes pinned round-robin across configured GPUs, matches handshakes by explicit `--worker-id`, exposes `workers_target` / `workers_total` / `workers_idle` / `active_sessions` on `GET /health`, polls `proc.poll()` every `0.5s` during startup to catch transient simulator crashes immediately (retrying up to `3×`), and guards `_replace_worker()` with an idempotent `replaced` flag so concurrent cohort aborts never leak or double-respawn workers.
 3. **Tier 1 Lossless + Tier 2 `render_quality` (`high` | `fast`) + PEAR Single-Slot IsaacSim Hardening**:
@@ -224,25 +220,42 @@ RPENT_RUN_ROBOLAB_INTEGRATION=1 RPENT_ROBOLAB_GPU=4 \
 
 ## Standalone Evaluation & SFT Data Collection
 
-Run standalone episodes or large-scale resumable SFT trajectory collection against any OpenAI-compatible serving endpoint (local SGLang continuous-batching replicas or remote APIs) with the exact same Harness v2 conversation, dynamic compaction, and binary transport.
+Run standalone episodes or large-scale resumable SFT trajectory collection against any OpenAI-compatible serving endpoint (local SGLang continuous-batching replicas or remote APIs) with the exact same Harness v2 conversation, dynamic compaction (`48k/65k`, `keep_messages=10`, `keep_recent_images=4`, `keep_recent_thinking=4`), and binary transport.
 
-See the full teammate guide in **[`SFT_DATA_COLLECTION.md`](./SFT_DATA_COLLECTION.md)** for multi-node dual-teacher collection, interrupt/resume, sharding, `robots/rl/sft_export.py` (`ms-swift` / `Qwen3.5-4B` format verification), and `swift sft` training flags.
+- For the **official 5-environment Tier-1 simulation benchmark suite** (`1,940` episodes across `LIBERO-PRO`, `RoboTwin 2.0`, `RoboLab-120`, `RoboDojo`, and `RoboUniverse`, including exact task/seed definitions and external checkpoint reproduction commands), see **[`eval/README.md`](../../eval/README.md)**.
+- For multi-node SFT collection and `ms-swift` export, see **[`SFT_DATA_COLLECTION.md`](./SFT_DATA_COLLECTION.md)**.
 
-Quick example:
+Quick standalone evaluation example (v2 unified defaults: `T=1.0`, `top_p=0.95`, `top_k=20`, `max_tokens=8192`, `keep=10/4/4`):
 
 ```bash
 python -m robots.rl.rollout \
   --model-url http://127.0.0.1:30000/v1 \
   --model-name Qwen3.8-27B \
+  --provider sglang \
   --sim-url http://127.0.0.1:28561 \
-  --tasks-jsonl /path/to/data/libero/eval.jsonl \
+  --tasks-jsonl eval/benchmarks/tier1/liberopro_980.jsonl \
   --output-dir /path/to/eval_out \
-  --concurrency 8 \
-  --max-turns 50 \
-  --max-tokens 16384 \
+  --concurrency 48 \
+  --max-turns 40 \
+  --temperature 1.0 \
+  --top-p 0.95 \
+  --top-k 20 \
+  --max-tokens 8192 \
+  --context-window 65536 \
+  --max-actions-per-call 4 \
+  --max-parallel-read-calls 8 \
+  --max-output-retries 1 \
   --context-management dynamic \
+  --compaction-max-tokens 48000 \
+  --keep-messages 10 \
+  --keep-recent-images 4 \
+  --keep-recent-thinking 4 \
+  --preserve-opening-images \
+  --compaction-tokenizer /path/to/Qwen3.8-27B \
+  --thinking \
   --include-jaw-mm \
-  --request-timeout-s 1200 \
+  --save-trajectory \
+  --request-timeout-s 900 \
   --resume
 ```
 
@@ -268,7 +281,6 @@ For topologies that aggregate simulator pools across multiple hosts or collocate
 | **Single-GPU Vulkan `VkResult: ERROR_DEVICE_LOST` (`EXIT=139`)** | A GPU with a wedged Vulkan driver state can still pass CUDA/NCCL/EGL checks while crashing every `SimulationApp` launch. | Pre-flight all 8 GPUs with simultaneous `SimulationApp` checks; keep Vulkan-faulty nodes on pure CUDA RL and assign only 8/8 Vulkan-healthy nodes to IsaacSim pools. |
 | **Dedicated 5-Env simulator node OOMs when oversubscribing IsaacSim workers** | Each active IsaacSim worker (`robodojo` / `robolab`) peaks at `~11.5–12.5 GiB` VRAM. | Cap IsaacSim at `4` workers/GPU (`16 RoboDojo + 16 RoboLab` staggered across 8× 80 GB GPUs) alongside `40 LIBERO + 40 MetaWorld + 32 RoboTwin + 8 SAM3` (`~58–65 GiB / 81.5 GiB` peak). |
 | **RoboLab `WhiteMugInCenterOfTableTask` crashes on open with `AttributeError: ... has no attribute 'bowl'`** | Upstream RoboLab declares `bowl` / `banana` in `contact_object_list` even though `objects_around_table.usda` lacks those scene prims. | `_install_contact_object_guard()` in `robots/robolab/episode_server.py` wraps `create_contact_sensors` before task registration and filters out phantom `contact_object_list` names absent from `env_cfg.scene`. |
-| **RoboPaint `submit_painting()` crashes 80-GPU RL with `Expected a finite terminal RoboPaint reward in [0, 1], found None`** | Under heavy multi-env load, Unity teardown inside `LocalRoboPaintEnv._settle()` can time out (`RuntimeError: 1 Unity processes did not exit`) after setting `episode_ended=True` and before scoring, previously bypassing `except RoboPaintError` and returning HTTP `200` with `done=True, reward=None`. | Fixed in `robots/rl/envs/robopaint.py` & `robots/rl/pool/worker.py`: extended `SIGKILL` reap grace to `10s`, wrapped `_close_player()` / unexpected `_step()` exceptions as retryable `RoboPaintError` (`unity_close` / `unity_runtime`) latching `infrastructure_error`, and added a hard `WorkerInfrastructureError` guard in `worker.py` forbidding any `done=True` receipt without a settled `reward` (returns HTTP `503` so `SimPoolManager` recycles the worker and RLinf retries/discards cleanly). |
 | **`httpx.ReadTimeout` in `robots/rl/rollout.py` under heavy 27B thinking concurrency** | Large thinking models (`max_tokens=16384`) serving 10+ concurrent multimodal turns can exceed the default `600s` client timeout. | Increase `--request-timeout-s` (e.g., `1200`–`3600`) and inspect `<ep_dir>/outcome.json` or logs to separate LLM latency from simulator pool errors. |
 
 ### 2. Multi-Node & Cross-Cluster Transport Pitfalls
@@ -425,13 +437,6 @@ Flange Z of `9.0 cm` produced a fine line. At `6.5–7.0 cm`, complete strokes m
 
 The prompt asks the model to plan only the next one or two stroke batches each turn and keep its reasoning short.
 
-## Real Franka Zero-Shot Deployment (`harness-v2-rl`)
-
-Deploy the `Qwen3.8-27B` Base, `global_step_60`, or `global_step_120` checkpoints zero-shot onto physical single-arm or dual-arm Franka FR3 + Robotiq 2F-85 robots via RPent's hardware RPC stack (`robots.dual_franka.env_server` / `robots.franka.env_server`) using the exact single-tool-per-turn RL workflow (`max_turns=40`):
-
-- **Full Deployment, Calibration & Troubleshooting Guide**: [`robots/rl/REAL_FRANKA_GUIDE.md`](REAL_FRANKA_GUIDE.md)
-- **Sanitized Launcher & SGLang TP=4 Scripts**: [`tools/rl/real_franka/`](../../tools/rl/real_franka/README.md) (`launch_sglang_tp4.sh`, `start_env_server.sh`, `check_status.sh`, `reset_robot.sh`, `run_eval.sh` with `--max-response-tokens` CLI override — defaults to `16384` for Base, `8192` for RL checkpoints)
-
 ## Unit Tests
 
 ```bash
@@ -443,3 +448,17 @@ pytest tests/unit_tests/robots/rl/test_rl_core.py \
 ```
 
 - **Burst-safe `max_concurrent_opens` & RoboPaint CPU affinity**: `SimPoolManager` supports `--max-concurrent-opens` (`max_concurrent_opens` in `serve.py` YAMLs) to bound simultaneous cold-launch RPCs (such as Unity `AgentArk.x86_64` startup waves) without restricting steady-state active sessions, while `_configure_robopaint` defaults `RPENT_WORKER_CPU_CORES=4` so Unity PhysX does not spawn 100+ threads per worker on high-core servers.
+
+## ARX5 Real-World Evaluation
+
+For zero-shot deployment of `rpent-harness-v2` checkpoints (and `Base`) onto physical single-arm (`real_arx`) or dual-arm (`real_dual_arx`) ARX5 X5 2023 stations under the identical unified V2 protocol (`T=1.0`, `top_p=0.95`, `top_k=20`, `max_tokens=8192`, `keep=10/4/4`, `max_parallel_read_calls=8`):
+
+- Deployment, calibration, and troubleshooting guide: **[`REAL_ARX_GUIDE.md`](./REAL_ARX_GUIDE.md)**
+- Station setup & run instructions: **[`tools/rl/real_arx/README.md`](../../tools/rl/real_arx/README.md)** ([中文指南](../../tools/rl/real_arx/README.zh-CN.md))
+
+## Real-Franka Zero-Shot Deployment
+
+For zero-shot deployment of `rpent-harness-v2` RL checkpoints (and `Base`) onto physical single-arm or dual-arm Franka Research 3 + Robotiq 2F-85 + RealSense D435i setups:
+
+- Full guide (General Frame / midpoint kinematics, `F_T_EE` + dynamic pad TCP, soft-impedance & `q7` folding, 3-tier parallel read execution, calibration verification, and troubleshooting): **[`REAL_FRANKA_GUIDE.md`](./REAL_FRANKA_GUIDE.md)**
+- Sanitized launch & operations scripts (`launch_sglang_tp4.sh`, `start_base_services.sh`, `start_env_server.sh`, `check_status.sh`, `reset_robot.sh`, `run_eval.sh`): **[`tools/rl/real_franka/README.md`](../../tools/rl/real_franka/README.md)**

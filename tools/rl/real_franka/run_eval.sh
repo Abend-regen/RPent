@@ -1,11 +1,15 @@
 #!/usr/bin/env bash
-# Clean CLI runner for Real-Franka zero-shot evaluation (single right/left arm or dual-arm).
-# Supports per-turn --max-response-tokens (default: 16384 for Base to avoid truncation, 8192 for Step120).
+# Clean CLI runner for Real-Franka zero-shot evaluation under `rpent-harness-v2`
+# (single-tool protocol default max_parallel_read_calls=1,
+# max_turns=40 single / 50 dual, max_tokens=8192, temperature=1.0, top_p=0.95, top_k=20).
 #
 # Examples:
-#   ./run_eval.sh --model step120 --arm right --reset --task "Pick up the red cube and place it onto the white plate."
-#   ./run_eval.sh --model base --max-response-tokens 16384 --arm right --reset --task "Pick up the red cube and place it onto the white plate."
-#   ./run_eval.sh --model step120 --arm dual --confirm --task "Hand over the cube from right hand to left hand."
+#   ./run_eval.sh --model v2-s80 --arm right --reset --config /path/to/rl_single_right.yaml \
+#     --task "Pick up the red cube and place it onto the white plate."
+#   ./run_eval.sh --model base --arm right --reset --config /path/to/rl_single_right.yaml \
+#     --task "Pick up the red cube and place it onto the white plate."
+#   ./run_eval.sh --model v2-s80 --arm dual --confirm --config /path/to/rl_dual.yaml \
+#     --task "Hand over the cube from the right arm to the left arm."
 set -euo pipefail
 
 unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY
@@ -18,18 +22,23 @@ ENV_PORT="${RPENT_ENV_PORT:-18081}"
 SAM3_ENDPOINT="${RPENT_SAM3_ENDPOINT:-http://127.0.0.1:44879}"
 CONFIG_DIR="${RPENT_RL_CONFIG_DIR:-${REPO_DIR}/robots/rl/configs}"
 RUNS_DIR="${RPENT_RUNS_DIR:-${REPO_DIR}/runs/real_franka}"
+V2_URL_DEFAULT="${RPENT_VLM_V2_URL:-http://127.0.0.1:30122/v1}"
+V2_MODEL_DEFAULT="${RPENT_VLM_V2_MODEL:-Qwen3.8-27B-V2-Stage1-Step80}"
 BASE_URL_DEFAULT="${RPENT_VLM_BASE_URL:-http://127.0.0.1:30100/v1}"
-STEP120_URL_DEFAULT="${RPENT_VLM_STEP120_URL:-http://127.0.0.1:30121/v1}"
 
-MODEL_PRESET="step120"
+MODEL_PRESET="v2-s80"
 MODEL_URL=""
 MODEL_NAME=""
 CONFIG_YAML=""
 ARM_MODE="right"
 TASK="Pick up the red cube and place it onto the white plate."
-MAX_TURNS=40
+MAX_TURNS=""
 MAX_RESPONSE_TOKENS=""
+MAX_PARALLEL_READ_CALLS="1"
 TEMPERATURE=""
+TOP_P=""
+TOP_K=""
+SEED=""
 CONFIRM_FLAG="--no-confirm"
 DO_RESET=0
 OUTPUT_DIR=""
@@ -40,23 +49,27 @@ usage() {
 Usage: run_eval.sh [options]
 
 Model selection:
-  --model <step120|base>          Preset model (default: step120)
-                                    step120 -> $RPENT_VLM_STEP120_URL (Qwen3.8-27B-Step120, default 8192 tok/turn)
-                                    base    -> $RPENT_VLM_BASE_URL    (Qwen3.8-27B-Base,    default 16384 tok/turn)
+  --model <v2-s80|base>           Preset model (default: v2-s80)
+                                    v2-s80 -> $RPENT_VLM_V2_URL   (Qwen3.8-27B-V2-Stage1-Step80, default 8192 tok/turn)
+                                    base   -> $RPENT_VLM_BASE_URL (Qwen3.8-27B-Base,             default 8192 tok/turn)
   --model-url <URL>               Custom OpenAI-compatible /v1 endpoint (overrides --model)
   --model-name <NAME>             Custom served-model-name (overrides --model)
 
-Inference budgets:
-  --max-response-tokens <N>       Turn-level max output tokens (alias: --max-tokens)
-                                    Defaults: base=16384 (16k), step120=8192
-  --max-turns <N>                 Max conversation turns (default: 40, aligned with RL)
-  --temperature <T>               Sampling temperature override (default from YAML: 0.2)
+Inference & protocol budgets:
+  --max-response-tokens <N>       Turn-level max output tokens (alias: --max-tokens, default: 8192)
+  --max-turns <N>                 Max conversation turns (default: env registry — 40 single, 50 dual)
+  --max-parallel-read-calls <N>   3-tier parallel segment/back_project cap per turn (default: 8; set 1 for single-tool)
+  --temperature <T>               Sampling temperature override (default: 1.0)
+  --top-p <P>                     Nucleus sampling top_p override (default: 0.95)
+  --top-k <K>                     Top-k sampling override for SGLang (default: 20)
+  --seed <S>                      Optional sampling seed (default: unset / None)
 
 Task & robot controls:
   --task "<PROMPT>"               English instruction (match tabletop object color/name for SAM3!)
   --arm <right|left|dual>         Single right arm / single left arm / dual arm (default: right)
-  --config <YAML>                 Explicit RL or rig YAML path (overrides default per-arm YAML)
+  --config <YAML>                 Explicit RL or rig YAML path (overrides default per-arm example YAML)
   --reset                         Open gripper(s) and reset robot to home before running
+  --observe-only                  Run read-only perception/planning turns and stop before execute_actions
   --confirm                       Require interactive Enter confirmation before every move_to
   --no-confirm                    Autonomous motion (default; type s+Enter=success, f+Enter=stop)
   --output-dir <DIR>              Artifact directory (default: $RPENT_RUNS_DIR/eval_<model>_<arm>_<ts>)
@@ -66,39 +79,43 @@ EOF
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --model)                MODEL_PRESET="$2"; shift 2 ;;
-    --model-url)            MODEL_URL="$2"; shift 2 ;;
-    --model-name)           MODEL_NAME="$2"; shift 2 ;;
-    --config)               CONFIG_YAML="$2"; shift 2 ;;
-    --arm)                  ARM_MODE="$2"; shift 2 ;;
-    --task)                 TASK="$2"; shift 2 ;;
-    --max-turns)            MAX_TURNS="$2"; shift 2 ;;
+    --model)                   MODEL_PRESET="$2"; shift 2 ;;
+    --model-url)               MODEL_URL="$2"; shift 2 ;;
+    --model-name)              MODEL_NAME="$2"; shift 2 ;;
+    --config)                  CONFIG_YAML="$2"; shift 2 ;;
+    --arm)                     ARM_MODE="$2"; shift 2 ;;
+    --task)                    TASK="$2"; shift 2 ;;
+    --max-turns)               MAX_TURNS="$2"; shift 2 ;;
     --max-response-tokens|--max-tokens)
-                            MAX_RESPONSE_TOKENS="$2"; shift 2 ;;
-    --temperature)          TEMPERATURE="$2"; shift 2 ;;
-    --reset)                DO_RESET=1; shift ;;
-    --confirm)              CONFIRM_FLAG=""; shift ;;
-    --no-confirm)           CONFIRM_FLAG="--no-confirm"; shift ;;
-    --output-dir)           OUTPUT_DIR="$2"; shift 2 ;;
-    -h|--help)              usage; exit 0 ;;
-    *)                      EXTRA_ARGS+=("$1"); shift ;;
+                               MAX_RESPONSE_TOKENS="$2"; shift 2 ;;
+    --max-parallel-read-calls) MAX_PARALLEL_READ_CALLS="$2"; shift 2 ;;
+    --temperature)             TEMPERATURE="$2"; shift 2 ;;
+    --top-p)                   TOP_P="$2"; shift 2 ;;
+    --top-k)                   TOP_K="$2"; shift 2 ;;
+    --seed)                    SEED="$2"; shift 2 ;;
+    --reset)                   DO_RESET=1; shift ;;
+    --confirm)                 CONFIRM_FLAG=""; shift ;;
+    --no-confirm)              CONFIRM_FLAG="--no-confirm"; shift ;;
+    --output-dir)              OUTPUT_DIR="$2"; shift 2 ;;
+    -h|--help)                 usage; exit 0 ;;
+    *)                         EXTRA_ARGS+=("$1"); shift ;;
   esac
 done
 
 case "${MODEL_PRESET}" in
-  step120)
-    [[ -z "${MODEL_URL}" ]]           && MODEL_URL="${STEP120_URL_DEFAULT}"
-    [[ -z "${MODEL_NAME}" ]]          && MODEL_NAME="Qwen3.8-27B-Step120"
+  v2-s80|v2)
+    [[ -z "${MODEL_URL}" ]]           && MODEL_URL="${V2_URL_DEFAULT}"
+    [[ -z "${MODEL_NAME}" ]]          && MODEL_NAME="${V2_MODEL_DEFAULT}"
     [[ -z "${MAX_RESPONSE_TOKENS}" ]] && MAX_RESPONSE_TOKENS="8192"
     ;;
   base)
     [[ -z "${MODEL_URL}" ]]           && MODEL_URL="${BASE_URL_DEFAULT}"
     [[ -z "${MODEL_NAME}" ]]          && MODEL_NAME="Qwen3.8-27B-Base"
-    [[ -z "${MAX_RESPONSE_TOKENS}" ]] && MAX_RESPONSE_TOKENS="16384"
+    [[ -z "${MAX_RESPONSE_TOKENS}" ]] && MAX_RESPONSE_TOKENS="8192"
     ;;
   *)
     if [[ -z "${MODEL_URL}" || -z "${MODEL_NAME}" ]]; then
-      echo "Unknown --model '${MODEL_PRESET}'. Choose step120/base or pass --model-url and --model-name." >&2
+      echo "Unknown --model '${MODEL_PRESET}'. Choose v2-s80/base or pass --model-url and --model-name." >&2
       exit 2
     fi
     [[ -z "${MAX_RESPONSE_TOKENS}" ]] && MAX_RESPONSE_TOKENS="8192"
@@ -164,12 +181,16 @@ CMD=(
   --model-url "${MODEL_URL}"
   --model-name "${MODEL_NAME}"
   --task "${TASK}"
-  --max-turns "${MAX_TURNS}"
   --max-response-tokens "${MAX_RESPONSE_TOKENS}"
+  --max-parallel-read-calls "${MAX_PARALLEL_READ_CALLS}"
   --output-dir "${OUTPUT_DIR}"
 )
+[[ -n "${MAX_TURNS}" ]]    && CMD+=(--max-turns "${MAX_TURNS}")
 [[ -n "${CONFIRM_FLAG}" ]] && CMD+=("${CONFIRM_FLAG}")
 [[ -n "${TEMPERATURE}" ]]  && CMD+=(--temperature "${TEMPERATURE}")
+[[ -n "${TOP_P}" ]]        && CMD+=(--top-p "${TOP_P}")
+[[ -n "${TOP_K}" ]]        && CMD+=(--top-k "${TOP_K}")
+[[ -n "${SEED}" ]]         && CMD+=(--seed "${SEED}")
 if [[ ${#EXTRA_ARGS[@]} -gt 0 ]]; then
   CMD+=("${EXTRA_ARGS[@]}")
 fi
@@ -179,8 +200,10 @@ echo "  Repo dir            : ${REPO_DIR}"
 echo "  Config YAML         : ${CONFIG_YAML}"
 echo "  Arm mode            : ${ARM_MODE}"
 echo "  Model endpoint      : ${MODEL_NAME} @ ${MODEL_URL}"
+echo "  Max parallel reads  : ${MAX_PARALLEL_READ_CALLS} / turn (3-tier)"
 echo "  Max response tokens : ${MAX_RESPONSE_TOKENS} / turn"
-echo "  Max turns           : ${MAX_TURNS}  (s+Enter=success, f+Enter=stop)"
+echo "  Max turns           : ${MAX_TURNS:-auto (40 single / 50 dual)}  (s+Enter=success, f+Enter=stop)"
+echo "  Sampling overrides  : T=${TEMPERATURE:-1.0} top_p=${TOP_P:-0.95} top_k=${TOP_K:-20} seed=${SEED:-none}"
 echo "  Task                : ${TASK}"
 echo "  Output dir          : ${OUTPUT_DIR}"
 echo "============================================================"

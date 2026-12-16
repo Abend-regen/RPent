@@ -65,15 +65,25 @@ safety:
   max_torque_nm: 8.0
   confirm_before_move: true
 
-# Model & SAM3 inference endpoints (aligned with Qwen3.8-27B RL training)
+# Model & SAM3 inference endpoints (aligned with Qwen3.8-27B RL training & sim eval)
 inference:
   model_url: "http://127.0.0.1:8000/v1"
   model_name: "Qwen3.8-27B"
   sam3_endpoint: "http://127.0.0.1:9000"
   image_size: 512            # 640x480 -> 512x384 (192 tok/img)
   max_actions_per_call: 4
+  max_parallel_read_calls: 1
+  max_output_retries: 1
   include_jaw_mm: true
   max_turns: 50
-  temperature: 0.2
+  temperature: 1.0
   top_p: 0.95
+  top_k: 20
+  seed: null
   max_tokens: 8192
+  context_window: 65536
+  compaction_max_tokens: 48000
+  keep_messages: 6
+  keep_recent_images: 2
+  keep_recent_thinking: 2
+  preserve_opening_images: true

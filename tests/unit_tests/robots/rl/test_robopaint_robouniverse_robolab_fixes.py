@@ -148,7 +148,7 @@ def test_serve_builds_shared_gpu_reward_pool_commands() -> None:
 
 def test_router_and_manager_affinity_for_robolab_robodojo_robouniverse() -> None:
     rl_router = SimPoolRouter(environment="robolab", backends=["http://a", "http://b"])
-    assert rl_router.cohort_acquire_timeout_s == 5.0
+    assert rl_router.cohort_acquire_timeout_s == 2.0
     k_left = rl_router._affinity_key(
         {"task": {"task_name": "stack", "shoulder_camera": "over_shoulder_left_camera"}},
         default_env="robolab",

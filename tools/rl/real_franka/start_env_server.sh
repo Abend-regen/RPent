@@ -41,7 +41,7 @@ echo "[start_env_server] Starting ${SERVER_MODULE} (${ENV_HOST}:${ENV_PORT}) wit
 cd "${REPO_DIR}"
 nohup "${PYTHON_BIN}" -u -m "${SERVER_MODULE}" \
   --robot-config "${RIG_YAML}" \
-  --task-description "real_franka_rl_eval" \
+  --task-description "real_franka_v2_eval" \
   --transport http --host "${ENV_HOST}" --port "${ENV_PORT}" \
   > "${LOG_FILE}" 2>&1 < /dev/null &
 NEW_PID=$!

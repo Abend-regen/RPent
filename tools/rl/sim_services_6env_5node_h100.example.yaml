@@ -10,13 +10,13 @@
 # Per-node capacity (x5 nodes = 40 GPUs):
 #   - sam3      (:28520):  8w (1 per GPU)
 #   - curobo    (:28530-28537): 8w (1 per GPU shared CuRobo RPC service)
-#   - robolab   (:28564):  8w x 8 =  64 slots/node (320 cluster = 40g Stage 2; raise to 12w/n for Stage 3 60g)
-#   - robotwin  (:28562): 80w x 1 =  80 slots/node (400 cluster = 50g)
-#   - robodojo  (:28563):  8w x 8 =  64 slots/node (320 cluster = 40g)
+#   - robolab      (:28564): 32w x 1 = 32 slots/node on GPUs [0..3] (160 cluster, ~5.9 GiB/w, warm same-task reuse)
+#   - robotwin     (:28562): 80w x 1 = 80 slots/node (400 cluster = 50g)
+#   - robouniverse (:28568): 32w x 1 = 32 slots/node on GPUs [4..7] (160 cluster, ~4.7 GiB/w, warm same-case reuse)
 #   - maniskill (:28567): 72w x 1 =  72 slots/node (360 cluster >= 44g)
 #   - libero    (:28561): 76w x 1 =  76 slots/node (380 cluster >= 46g)
 #   - metaworld (:28565): 60w x 1 =  60 slots/node (300 cluster >= 36g)
-#   Total: 416 slots/node (2,080 cluster total >= 2,048 Stage 2/3 budget).
+#   Total: 352 concurrent physical workers/node (1,760 cluster physical workers; warm reuse streams 8-traj GRPO groups).
 
 host: 0.0.0.0
 log_dir: /path/to/rpent_ppo/logs/sim_services_6env_5node
@@ -68,16 +68,17 @@ simulators:
     python: /path/to/rpent_ppo/envs/libero/bin/python
     host: 0.0.0.0
     port: 28561
-    gpus: [0, 1, 2, 3, 4, 5, 6, 7]
+    gpus: [4, 5, 6, 7, 0, 1, 2, 3]
     workers: 76
     render_quality: fast
-    libero_type: standard
+    libero_type: pro
     sam3_endpoint: http://127.0.0.1:28520
     sam3_timeout_s: 600
     max_episodes_per_worker: 50
     max_concurrent_spawns: 16
     sleepable: false
     env:
+      LIBERO_TYPE: pro
       LIBERO_CONFIG_PATH: /path/to/rpent_ppo/assets/libero-config
       ROBOT_PLATFORM: LIBERO
       MUJOCO_GL: egl
@@ -87,7 +88,7 @@ simulators:
     python: /path/to/rpent_ppo/envs/robotwin/bin/python
     host: 0.0.0.0
     port: 28562
-    gpus: [0, 1, 2, 3, 4, 5, 6, 7]
+    gpus: [4, 5, 6, 7, 0, 1, 2, 3]
     workers: 80
     render_quality: fast
     assets_path: /path/to/rpent_ppo/assets/robotwin
@@ -102,25 +103,27 @@ simulators:
       MUJOCO_GL: egl
       PYOPENGL_PLATFORM: egl
 
-  robodojo:
-    python: /path/to/rpent_ppo/envs/robodojo/bin/python
+  robouniverse:
+    python: /path/to/rpent_ppo/envs/robouniverse/bin/python
     host: 0.0.0.0
-    port: 28563
-    gpus: [0, 1, 2, 3, 4, 5, 6, 7]
-    workers: 8
-    slots_per_worker: 8
+    port: 28568
+    gpus: [4, 5, 6, 7]
+    workers: 32
     render_quality: fast
-    assets_path: /path/to/rpent_ppo/assets/robodojo
+    max_workers_per_case: 2
+    min_free_vram_gb: 4.8
+    open_est_vram_gb: 4.6
+    assets_path: /path/to/rpent_ppo/assets/robouniverse
     sam3_endpoint: http://127.0.0.1:28520
     sam3_timeout_s: 600
-    max_episodes_per_worker: 120
+    max_episodes_per_worker: 40
     max_concurrent_spawns: 8
     sleepable: false
     env:
       OMNI_KIT_ACCEPT_EULA: Y
       ACCEPT_EULA: Y
       PRIVACY_CONSENT: Y
-      ROBODOJO_ASSETS_ROOT: /path/to/rpent_ppo/assets/robodojo
+      ROBOUNIVERSE_ASSETS_ROOT: /path/to/rpent_ppo/assets/robouniverse
       VK_ICD_FILENAMES: /etc/vulkan/icd.d/nvidia_icd.json
       RPENT_ISAAC_KIT_ARGS: >-
         --/rtx/verifyDriverVersion/enabled=false
@@ -133,9 +136,12 @@ simulators:
     python: /path/to/rpent_ppo/envs/robolab/bin/python
     host: 0.0.0.0
     port: 28564
-    gpus: [4, 5, 6, 7, 0, 1, 2, 3]
-    workers: 8
-    slots_per_worker: 8
+    gpus: [0, 1, 2, 3]
+    workers: 32
+    slots_per_worker: 1
+    max_workers_per_case: 4
+    min_free_vram_gb: 4.5
+    open_est_vram_gb: 3.5
     render_quality: fast
     sam3_endpoint: http://127.0.0.1:28520
     sam3_timeout_s: 600
@@ -160,7 +166,7 @@ simulators:
     python: /path/to/rpent_ppo/envs/metaworld/bin/python
     host: 0.0.0.0
     port: 28565
-    gpus: [0, 1, 2, 3, 4, 5, 6, 7]
+    gpus: [4, 5, 6, 7, 0, 1, 2, 3]
     workers: 60
     render_quality: fast
     sam3_endpoint: http://127.0.0.1:28520
@@ -176,7 +182,7 @@ simulators:
     python: /path/to/rpent_ppo/envs/maniskill/bin/python
     host: 0.0.0.0
     port: 28567
-    gpus: [0, 1, 2, 3, 4, 5, 6, 7]
+    gpus: [4, 5, 6, 7, 0, 1, 2, 3]
     workers: 72
     render_quality: fast
     sam3_endpoint: http://127.0.0.1:28520
@@ -213,17 +219,17 @@ simulators:
 #       - http://env-node-3:28562
 #       - http://env-node-4:28562
 #       - http://env-node-5:28562
-#   robodojo:
-#     python: /path/to/rpent_ppo/envs/robodojo/bin/python
+#   robouniverse:
+#     python: /path/to/rpent_ppo/envs/robouniverse/bin/python
 #     host: 0.0.0.0
-#     port: 28563
+#     port: 28568
 #     request_timeout_s: 1800
 #     backends:
-#       - http://env-node-1:28563
-#       - http://env-node-2:28563
-#       - http://env-node-3:28563
-#       - http://env-node-4:28563
-#       - http://env-node-5:28563
+#       - http://env-node-1:28568
+#       - http://env-node-2:28568
+#       - http://env-node-3:28568
+#       - http://env-node-4:28568
+#       - http://env-node-5:28568
 #   robolab:
 #     python: /path/to/rpent_ppo/envs/robolab/bin/python
 #     host: 0.0.0.0

@@ -175,6 +175,17 @@ def venv_has_isaaclab(sim_python: str) -> bool:
     return any(venv_root.glob("lib/python3*/site-packages/isaaclab*"))
 
 
+def venv_has_isaacsim(sim_python: str) -> bool:
+    """Return True when ``sim_python`` belongs to a standalone IsaacSim virtual environment."""
+    py_path = Path(sim_python).absolute()
+    if not py_path.is_file() or len(py_path.parents) < 2:
+        return False
+    venv_root = py_path.parents[1]
+    return any(venv_root.glob("lib/python3*/site-packages/isaacsim*")) or any(
+        venv_root.glob("lib/python3*/site-packages/omni*")
+    )
+
+
 def _infer_shm_workspace_root() -> Path | None:
     """Infer an active ``/dev/shm/<workspace>`` root from env vars without hardcoded names."""
     shm_env = os.environ.get("RPENT_SHM_ROOT", "").strip()
@@ -362,6 +373,19 @@ def prepare_isaac_worker_cache(
     (worker_cache_dir / ISAAC_KIT_CACHE_DIR_NAME).mkdir(parents=True, exist_ok=True)
     for sub in ISAAC_WORKER_CACHE_VARS.values():
         (worker_cache_dir / sub).mkdir(parents=True, exist_ok=True)
+    tex_cache = worker_cache_dir / "xdg_cache" / "ov" / "texturecache"
+    if tex_cache.is_symlink() and not tex_cache.exists():
+        try:
+            raw_target = Path(os.readlink(tex_cache))
+            resolved_target = (
+                raw_target
+                if raw_target.is_absolute()
+                else (tex_cache.parent / raw_target).resolve()
+            )
+            resolved_target.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            tex_cache.unlink(missing_ok=True)
+            tex_cache.mkdir(parents=True, exist_ok=True)
     xdg_rt = worker_cache_dir / ISAAC_XDG_RUNTIME_DIR_NAME
     xdg_rt.mkdir(mode=0o700, parents=True, exist_ok=True)
 
@@ -411,12 +435,16 @@ def ensure_isaac_cache_template(
         env_overrides = prepare_isaac_worker_cache(None, template_dir)
 
         host_tex_cache = Path("/root/.cache/ov/texturecache")
-        if host_tex_cache.is_dir():
+        tex_target = host_tex_cache if host_tex_cache.is_dir() else (cache_root / "shared_texturecache")
+        try:
+            tex_target.mkdir(parents=True, exist_ok=True)
             ov_dir = template_dir / "xdg_cache" / "ov"
             ov_dir.mkdir(parents=True, exist_ok=True)
             tex_link = ov_dir / "texturecache"
-            if not tex_link.exists():
-                tex_link.symlink_to(host_tex_cache)
+            if not tex_link.exists() and not tex_link.is_symlink():
+                tex_link.symlink_to(tex_target)
+        except OSError:
+            pass
 
         env = os.environ.copy()
         for k in (
@@ -683,7 +711,9 @@ class MPSDaemon:
 def _run_warmup_cli() -> None:
     presize_fd_table()
     parser = argparse.ArgumentParser(description="Warm PEAR portable IsaacSim cache template")
-    parser.add_argument("--warmup-env", choices=("robolab", "robodojo"), required=True)
+    parser.add_argument(
+        "--warmup-env", choices=("robolab", "robodojo", "robouniverse"), required=True
+    )
     parser.add_argument("--gpu", type=int, required=True)
     parser.add_argument("--assets-path", default=None)
     args = parser.parse_args()
@@ -712,6 +742,45 @@ def _run_warmup_cli() -> None:
             rt.close_slot("warmup")
             (template_dir / ".warmup_scene_done").write_text("ok\n")
             rt.close()
+        elif args.warmup_env == "robouniverse":
+            from isaacsim import SimulationApp
+
+            from robots.rl.robouniverse.runtime import _FAST_KIT_FLAGS
+
+            app = SimulationApp(
+                {
+                    "headless": True,
+                    "multi_gpu": False,
+                    "active_gpu": int(args.gpu),
+                    "physics_gpu": 0,
+                    "fast_shutdown": True,
+                    "width": 64,
+                    "height": 64,
+                    "window_width": 64,
+                    "window_height": 64,
+                    "anti_aliasing": 3,
+                    "denoiser": False,
+                    "samples_per_pixel_per_frame": 1,
+                    "max_bounces": 1,
+                    "max_specular_transmission_bounces": 2,
+                    "max_volume_bounces": 0,
+                    "enable_crashreporter": False,
+                    "disable_viewport_updates": True,
+                    "limit_cpu_threads": 4,
+                    "extra_args": [
+                        "--portable-root",
+                        str(portable_root),
+                        *PEAR_ISAAC_KIT_FLAGS,
+                        *_FAST_KIT_FLAGS,
+                        "--/physics/updateToUsd=true",
+                    ],
+                }
+            )
+            shrink_openexr_pools(2)
+            for _ in range(3):
+                app.update()
+            (template_dir / ".warmup_scene_done").write_text("ok\n")
+            app.close()
         else:
             from robots.robodojo.rlinf_env import RoboDojoEpisodeRuntime
 
