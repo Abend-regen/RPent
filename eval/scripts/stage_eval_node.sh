@@ -161,10 +161,13 @@ for v in [
     "robotwin",
 ]:
     vdir = stage / "envs" / v
+    src_cfg = Path(root) / "envs" / v / "pyvenv.cfg"
+    if src_cfg.is_file():
+        (vdir / "pyvenv.cfg").write_text(src_cfg.read_text(encoding="utf-8"), encoding="utf-8")
     rw = rewrite_staged_venv(
         vdir,
         stage_root=stage,
-        staged_python_home=stage / "envs" / ".python",
+        staged_python_home=None,
         staged_rpent=stage / "repos" / "RPent",
         staged_rlinf=stage / "repos" / "RLinf",
         old_roots=old_roots,
