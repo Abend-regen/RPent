@@ -864,7 +864,7 @@ def default_max_turns(environment: str) -> int:
     """Return the default max turns for ``environment``.
 
     Aligned with online RL ``async_base.yaml``: 80 for RoboPaint, 60 for
-    RoboDojo, 50 for RoboUniverse and RealDualFranka, 40 for all others.
+    RoboDojo and RealDualArx, 50 for RoboUniverse and RealDualFranka, 40 for all others.
     """
     return int(DEFAULT_MAX_TURNS.get(environment, 40))
 
@@ -1012,7 +1012,7 @@ for _spec in (
         default_vram_policy_gb=(0.0, 0.0),
         primitives_module="robots.rl.envs.real_arx",
         primitives_cls_name="RealArxRLPrimitives",
-        default_max_turns=50,
+        default_max_turns=60,
         backend_cls=RealArxBackend,
     ),
     EnvSpec(

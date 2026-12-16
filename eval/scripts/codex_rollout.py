@@ -186,7 +186,7 @@ class StepToolGuard:
         self,
         *,
         conv: EpisodeConversation,
-        max_parallel_read_calls: int = 8,
+        max_parallel_read_calls: int = 1,
         max_output_retries: int = 1,
     ) -> None:
         self._conv = conv
@@ -247,13 +247,17 @@ class StepToolGuard:
 
         # Delegate exact schema, relational, seen_views (33a11aa), and known_mask_ids validation
         # to RPent's canonical validator.
+        enforce_masks = (
+            self._conv._seen_views_active
+            or self._max_parallel_read_calls > 1
+        )
         err_kind, err_msg, validated_list = validate_tool_calls_batch(
             [{"id": call_id, "name": tool_name, "arguments": raw_arguments}],
             self._conv._tool_schemas,
             self._conv.environment,
             max_parallel_read_calls=self._max_parallel_read_calls,
             seen_views=self._conv.seen_views,
-            known_mask_ids=self._conv.known_mask_ids,
+            known_mask_ids=self._conv.known_mask_ids if enforce_masks else None,
             latest_step=self._conv.latest_step,
             default_camera=self._conv.default_camera,
             enforce_seen_views=self._conv._seen_views_active,
@@ -467,7 +471,7 @@ async def run_codex_episode(
     max_episode_steps: int = 10000,
     image_size: int | None = None,
     max_actions_per_call: int = 4,
-    max_parallel_read_calls: int = 8,
+    max_parallel_read_calls: int = 1,
     max_output_retries: int = 1,
     include_jaw_mm: bool = True,
     auto_compact_token_limit: int | None = None,
@@ -1075,7 +1079,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-episode-steps", type=int, default=10000)
     p.add_argument("--image-size", type=int, default=None)
     p.add_argument("--max-actions-per-call", type=int, default=4)
-    p.add_argument("--max-parallel-read-calls", type=int, default=8)
+    p.add_argument("--max-parallel-read-calls", type=int, default=1)
     p.add_argument("--max-output-retries", type=int, default=1)
     p.add_argument("--include-jaw-mm", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--auto-compact-token-limit", type=int, default=None, help="Optional override (default: Codex native ~258k)")

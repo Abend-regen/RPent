@@ -58,7 +58,7 @@ Model selection:
 Inference & protocol budgets:
   --max-response-tokens <N>       Turn-level max output tokens (alias: --max-tokens, default: 8192)
   --max-turns <N>                 Max conversation turns (default: env registry — 40 single, 50 dual)
-  --max-parallel-read-calls <N>   3-tier parallel segment/back_project cap per turn (default: 8; set 1 for single-tool)
+  --max-parallel-read-calls <N>   Parallel segment/back_project cap per turn (default: 1, single-tool RL-aligned)
   --temperature <T>               Sampling temperature override (default: 1.0)
   --top-p <P>                     Nucleus sampling top_p override (default: 0.95)
   --top-k <K>                     Top-k sampling override for SGLang (default: 20)
@@ -103,7 +103,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 case "${MODEL_PRESET}" in
-  v2-s80|v2)
+  rua-r1|v2-s80|v2)
     [[ -z "${MODEL_URL}" ]]           && MODEL_URL="${V2_URL_DEFAULT}"
     [[ -z "${MODEL_NAME}" ]]          && MODEL_NAME="${V2_MODEL_DEFAULT}"
     [[ -z "${MAX_RESPONSE_TOKENS}" ]] && MAX_RESPONSE_TOKENS="8192"
@@ -200,7 +200,7 @@ echo "  Repo dir            : ${REPO_DIR}"
 echo "  Config YAML         : ${CONFIG_YAML}"
 echo "  Arm mode            : ${ARM_MODE}"
 echo "  Model endpoint      : ${MODEL_NAME} @ ${MODEL_URL}"
-echo "  Max parallel reads  : ${MAX_PARALLEL_READ_CALLS} / turn (3-tier)"
+echo "  Max parallel reads  : ${MAX_PARALLEL_READ_CALLS} / turn"
 echo "  Max response tokens : ${MAX_RESPONSE_TOKENS} / turn"
 echo "  Max turns           : ${MAX_TURNS:-auto (40 single / 50 dual)}  (s+Enter=success, f+Enter=stop)"
 echo "  Sampling overrides  : T=${TEMPERATURE:-1.0} top_p=${TOP_P:-0.95} top_k=${TOP_K:-20} seed=${SEED:-none}"

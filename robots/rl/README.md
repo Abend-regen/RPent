@@ -220,12 +220,12 @@ RPENT_RUN_ROBOLAB_INTEGRATION=1 RPENT_ROBOLAB_GPU=4 \
 
 ## Standalone Evaluation & SFT Data Collection
 
-Run standalone episodes or large-scale resumable SFT trajectory collection against any OpenAI-compatible serving endpoint (local SGLang continuous-batching replicas or remote APIs) with the exact same Harness v2 conversation, dynamic compaction (`48k/65k`, `keep_messages=10`, `keep_recent_images=4`, `keep_recent_thinking=4`), and binary transport.
+Run standalone episodes or large-scale resumable SFT trajectory collection against any OpenAI-compatible serving endpoint (local SGLang continuous-batching replicas or remote APIs) with the exact same `rua-r1` / Harness v2 conversation, dynamic compaction (`48k/65k`, `keep_messages=6`, `keep_recent_images=2`, `keep_recent_thinking=2`), and binary transport.
 
 - For the **official 5-environment Tier-1 simulation benchmark suite** (`1,940` episodes across `LIBERO-PRO`, `RoboTwin 2.0`, `RoboLab-120`, `RoboDojo`, and `RoboUniverse`, including exact task/seed definitions and external checkpoint reproduction commands), see **[`eval/README.md`](../../eval/README.md)**.
 - For multi-node SFT collection and `ms-swift` export, see **[`SFT_DATA_COLLECTION.md`](./SFT_DATA_COLLECTION.md)**.
 
-Quick standalone evaluation example (v2 unified defaults: `T=1.0`, `top_p=0.95`, `top_k=20`, `max_tokens=8192`, `keep=10/4/4`):
+Quick standalone evaluation example (`rua-r1` unified defaults: `T=1.0`, `top_p=0.95`, `top_k=20`, `max_tokens=8192`, `max_parallel_read_calls=1`, `keep=6/2/2`):
 
 ```bash
 python -m robots.rl.rollout \
@@ -243,13 +243,13 @@ python -m robots.rl.rollout \
   --max-tokens 8192 \
   --context-window 65536 \
   --max-actions-per-call 4 \
-  --max-parallel-read-calls 8 \
+  --max-parallel-read-calls 1 \
   --max-output-retries 1 \
   --context-management dynamic \
   --compaction-max-tokens 48000 \
-  --keep-messages 10 \
-  --keep-recent-images 4 \
-  --keep-recent-thinking 4 \
+  --keep-messages 6 \
+  --keep-recent-images 2 \
+  --keep-recent-thinking 2 \
   --preserve-opening-images \
   --compaction-tokenizer /path/to/Qwen3.8-27B \
   --thinking \
@@ -451,7 +451,7 @@ pytest tests/unit_tests/robots/rl/test_rl_core.py \
 
 ## ARX5 Real-World Evaluation
 
-For zero-shot deployment of `rpent-harness-v2` checkpoints (and `Base`) onto physical single-arm (`real_arx`) or dual-arm (`real_dual_arx`) ARX5 X5 2023 stations under the identical unified V2 protocol (`T=1.0`, `top_p=0.95`, `top_k=20`, `max_tokens=8192`, `keep=10/4/4`, `max_parallel_read_calls=8`):
+For zero-shot deployment of `rua-r1` checkpoints (and `Base`) onto physical single-arm (`real_arx`) or dual-arm (`real_dual_arx`) ARX5 X5 2023 stations under the identical unified `rua-r1` protocol (`T=1.0`, `top_p=0.95`, `top_k=20`, `max_tokens=8192`, `keep=6/2/2`, `max_parallel_read_calls=1`):
 
 - Deployment, calibration, and troubleshooting guide: **[`REAL_ARX_GUIDE.md`](./REAL_ARX_GUIDE.md)**
 - Station setup & run instructions: **[`tools/rl/real_arx/README.md`](../../tools/rl/real_arx/README.md)** ([中文指南](../../tools/rl/real_arx/README.zh-CN.md))

@@ -227,7 +227,7 @@ def convert_rig_yaml_to_rl_config(
                 "sam3_endpoint": "http://127.0.0.1:44879",
                 "image_size": 512,
                 "max_actions_per_call": 4,
-                "max_parallel_read_calls": 8,
+                "max_parallel_read_calls": 1,
                 "max_output_retries": 1,
                 "include_jaw_mm": True,
                 "max_turns": 50,
@@ -238,6 +238,10 @@ def convert_rig_yaml_to_rl_config(
                 "max_tokens": 8192,
                 "context_window": 65536,
                 "compaction_max_tokens": 48000,
+                "keep_messages": 6,
+                "keep_recent_images": 2,
+                "keep_recent_thinking": 2,
+                "preserve_opening_images": True,
             },
         }
 
@@ -317,7 +321,7 @@ def convert_rig_yaml_to_rl_config(
             "sam3_endpoint": "http://127.0.0.1:44879",
             "image_size": 512,
             "max_actions_per_call": 4,
-            "max_parallel_read_calls": 8,
+            "max_parallel_read_calls": 1,
             "max_output_retries": 1,
             "include_jaw_mm": True,
             "max_turns": 40,
@@ -328,6 +332,10 @@ def convert_rig_yaml_to_rl_config(
             "max_tokens": 8192,
             "context_window": 65536,
             "compaction_max_tokens": 48000,
+            "keep_messages": 6,
+            "keep_recent_images": 2,
+            "keep_recent_thinking": 2,
+            "preserve_opening_images": True,
         },
     }
 

@@ -60,7 +60,7 @@ Without a model URL, the evaluator saves one observation after any initial depth
 
 ## Run an episode
 
-Provide locally accessible SGLang and SAM3 endpoints as described in the model and SAM3 sections of the [Franka guide](../real_franka/README.md). The example stops before the first action. Select `--arm left|right|dual`. ARX5 inherits the unified V2 episode defaults from `run_toolkit_episode`: `max_parallel_read_calls=1`, `max_actions_per_call=4`, `max_output_retries=1`, `max_turns=40` (single arm) or `50` (dual arm), `temperature=1.0`, `top_p=0.95`, `top_k=20`, `seed=None`, `max_tokens=8192` for both `v2-s80` and `base`, and dynamic compaction (`48000 / 65536`, `keep_messages=6`, `keep_recent_images=2`, `keep_recent_thinking=2`, `preserve_opening_images=True`).
+Provide locally accessible SGLang and SAM3 endpoints as described in the model and SAM3 sections of the [Franka guide](../real_franka/README.md). The example stops before the first action. Select `--arm left|right|dual`. ARX5 inherits the unified `rua-r1` episode defaults from `run_toolkit_episode`: `max_parallel_read_calls=1`, `max_actions_per_call=4`, `max_output_retries=1`, `max_turns=40` (single arm) or `60` (dual arm, matching `robodojo=60`), `temperature=1.0`, `top_p=0.95`, `top_k=20`, `seed=None`, `max_tokens=8192`, and dynamic compaction (`48000 / 65536`, `keep_messages=6`, `keep_recent_images=2`, `keep_recent_thinking=2`, `preserve_opening_images=True`).
 
 ```bash
 arx_eval --arm right --model v2-s80 --model-url http://127.0.0.1:30122/v1 \

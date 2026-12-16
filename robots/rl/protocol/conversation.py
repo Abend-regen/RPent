@@ -1174,7 +1174,7 @@ class EpisodeConversation:
         """Validate 1..K calls under the 3-tier protocol; append retry feedback if within budget."""
         enforce_masks = (
             self._seen_views_active
-            or bool(self.known_mask_ids)
+            or self.max_parallel_read_calls > 1
             or len(calls) > 1
         )
         err_kind, err_msg, args_list = validate_tool_calls_batch(

@@ -66,12 +66,34 @@ def main(argv: list[str] | None = None) -> None:
     mode.add_argument(
         "--no-confirm", action="store_true", help="Allow autonomous physical commands."
     )
-    parser.add_argument("--model", choices=("v2-s80", "base"), default="v2-s80")
+    parser.add_argument(
+        "--model",
+        default="v2-s80",
+        help="Preset model tag ('v2-s80', 'rua-r1', 'base', or custom served model name).",
+    )
+    parser.add_argument(
+        "--model-name",
+        default=None,
+        help="Explicit served model name override (overrides --model preset mapping).",
+    )
     parser.add_argument(
         "--model-url",
         help="Local OpenAI-compatible /v1 endpoint. Omit for a single RGB-D observation.",
     )
     parser.add_argument("--sam3-endpoint", default="http://127.0.0.1:44879")
+    parser.add_argument("--max-turns", type=int, default=None)
+    parser.add_argument(
+        "--max-response-tokens",
+        "--max-tokens",
+        dest="max_tokens",
+        type=int,
+        default=None,
+    )
+    parser.add_argument("--max-parallel-read-calls", type=int, default=None)
+    parser.add_argument("--temperature", type=float, default=None)
+    parser.add_argument("--top-p", type=float, default=None)
+    parser.add_argument("--top-k", type=int, default=None)
+    parser.add_argument("--seed", type=int, default=None)
     args = parser.parse_args(argv)
     motion = args.confirm or args.no_confirm
     if motion and not args.model_url:
@@ -120,17 +142,36 @@ def main(argv: list[str] | None = None) -> None:
                 )
                 logger.info("Recorded ARX5 observation at %s", output)
             return
-        base = args.model == "base"
+        if args.model_name:
+            served_model_name = args.model_name
+        elif args.model == "base":
+            served_model_name = "Qwen3.8-27B-Base"
+        elif args.model in {"v2-s80", "v2"}:
+            served_model_name = "Qwen3.8-27B-V2-Stage1-Step80"
+        else:
+            served_model_name = args.model
+        inf_cfg: dict[str, object] = {
+            "model_name": served_model_name,
+            "model_url": args.model_url,
+        }
+        if args.max_tokens is not None:
+            inf_cfg["max_tokens"] = int(args.max_tokens)
+        if args.max_parallel_read_calls is not None:
+            inf_cfg["max_parallel_read_calls"] = int(args.max_parallel_read_calls)
+        if args.temperature is not None:
+            inf_cfg["temperature"] = float(args.temperature)
+        if args.top_p is not None:
+            inf_cfg["top_p"] = float(args.top_p)
+        if args.top_k is not None:
+            inf_cfg["top_k"] = int(args.top_k)
+        if args.seed is not None:
+            inf_cfg["seed"] = int(args.seed)
         run_toolkit_episode(
             toolkit,
-            {
-                "model_name": "Qwen3.8-27B-Base"
-                if base
-                else "Qwen3.8-27B-V2-Stage1-Step80",
-                "model_url": args.model_url,
-            },
+            inf_cfg,
             task=args.task,
             observe_only=not motion,
+            max_turns_override=args.max_turns,
             close_env=False,
             output_dir=output,
         )

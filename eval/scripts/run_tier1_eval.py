@@ -413,8 +413,8 @@ def run_rollout_env(
     keep_messages: int = 6,
     keep_recent_images: int = 2,
     keep_recent_thinking: int = 2,
-    top_p: float = 1.0,
-    top_k: int = -1,
+    top_p: float = 0.95,
+    top_k: int = 20,
     max_parallel_read_calls: int = 1,
     max_sweeps: int = 4,
 ) -> int:
@@ -595,14 +595,14 @@ def main() -> None:
     parser.add_argument(
         "--top-p",
         type=float,
-        default=1.0,
-        help="Sampling top_p forwarded to rollout.py (default: 1.0)",
+        default=0.95,
+        help="Sampling top_p forwarded to rollout.py (default: 0.95)",
     )
     parser.add_argument(
         "--top-k",
         type=int,
-        default=-1,
-        help="Sampling top_k forwarded to rollout.py (default: -1)",
+        default=20,
+        help="Sampling top_k forwarded to rollout.py (default: 20)",
     )
     parser.add_argument(
         "--max-parallel-read-calls",

@@ -172,8 +172,8 @@ async def run_episode(
     context_window: int = 65536,
     max_episode_steps: int = 10000,
     temperature: float = 1.0,
-    top_p: float = 1.0,
-    top_k: int = -1,
+    top_p: float = 0.95,
+    top_k: int = 20,
     seed: int | None = None,
     thinking: bool = True,
     reasoning_effort: str | None = None,
@@ -796,7 +796,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--max-turns",
         type=int,
         default=None,
-        help="Override per-environment turn budget (default: 80 robopaint, 60 robodojo, 50 robouniverse/real_dual_franka, 40 others)",
+        help="Override per-environment turn budget (default: 80 robopaint, 60 robodojo/real_dual_arx, 50 robouniverse/real_dual_franka, 40 others)",
     )
     parser.add_argument(
         "--recover-incomplete-decisions",
@@ -817,8 +817,8 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Simulator step limit passed to /sessions/open (default: 10000)",
     )
     parser.add_argument("--temperature", type=float, default=1.0)
-    parser.add_argument("--top-p", type=float, default=1.0)
-    parser.add_argument("--top-k", type=int, default=-1)
+    parser.add_argument("--top-p", type=float, default=0.95)
+    parser.add_argument("--top-k", type=int, default=20)
     parser.add_argument(
         "--seed",
         type=int,
@@ -854,7 +854,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--max-output-retries",
         type=int,
         default=1,
-        help="Monotonic episode-wide protocol validation retry budget (default: 1)",
+        help="Per-turn protocol validation retry budget matching RLinf (default: 1)",
     )
     parser.add_argument(
         "--include-jaw-mm",

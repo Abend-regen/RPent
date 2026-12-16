@@ -64,9 +64,9 @@ All simulation evaluations (`eval/scripts/run_tier1_eval.py`, `robots/rl/sft/rol
 |---|---:|---|
 | `context_management` | `dynamic` | Token-threshold batch compaction |
 | `compaction_max_tokens` | `48000` | Triggered via exact Qwen3.8 HF tokenizer (`--compaction-tokenizer`) |
-| `keep_messages` | `10` | Retain at least the 10 most recent logical messages |
-| `keep_recent_images` | `4` | Retain images in the 4 most recent image-bearing messages |
-| `keep_recent_thinking` | `4` | Retain `<think>` blocks in the 4 most recent assistant turns |
+| `keep_messages` | `6` | Retain at least the 6 most recent logical messages |
+| `keep_recent_images` | `2` | Retain images in the 2 most recent image-bearing messages |
+| `keep_recent_thinking` | `2` | Retain `<think>` blocks in the 2 most recent assistant turns |
 | `preserve_opening_images` | `True` | Always preserve `step=0` all-camera opening images |
 
 ### 2.3 Tool Workflow, Retries & Turn Budgets
@@ -74,10 +74,10 @@ All simulation evaluations (`eval/scripts/run_tier1_eval.py`, `robots/rl/sft/rol
 | Parameter | Value | Notes |
 |---|---:|---|
 | `max_actions_per_call` | `4` | Max sequential actions in one `execute_actions` call |
-| `max_parallel_read_calls` | `8` | Max concurrent `segment` / `back_project` calls in one turn (3-tier workflow) |
-| `max_output_retries` | `1` | Episode-wide cumulative format retry budget in Eval (`0` in RL training) |
+| `max_parallel_read_calls` | `1` | Single tool call per turn (100% aligned with `rua-r1` / `harness-v2-rl` RL training) |
+| `max_output_retries` | `1` | Per-turn format/schema retry budget aligned with `rua-r1` RL training |
 | `include_jaw_mm` | `True` | Exposes physical inner-pad jaw opening in mm where calibrated |
-| `seen_views` policy | Relaxed on latest-step text `segment` | Latest-step text-only `segment(prompt=..., camera=...)` supports lazy frame capture; `segment(point=...)`, `back_project`, and historical steps remain strictly guarded |
+| `seen_views` / `known_mask_ids` | Disabled by default (`False`) | Matches `harness-v2-rl` single-tool execution (`back_project` errors return inside `<tool_response>` without killing the episode) |
 | `max_turns` | `40` / `50` / `60` | `40`: LIBERO-PRO, RoboTwin, RoboLab; `50`: RoboUniverse; `60`: RoboDojo |
 | Persistence | `--save-trajectory --resume` | Writes lossless `full_messages`, `usage`, `rollout_config`, and PNGs under `<output_root>/<model_tag>/<env>/` |
 

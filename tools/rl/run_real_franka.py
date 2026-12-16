@@ -814,13 +814,45 @@ def run_toolkit_episode(
                             thinking_enabled=False,
                             parse_diag="missing_think_end" if missing_think else None,
                         )
-                    _, _, _, should_retry = conv.record_protocol_error_or_retry(
-                        err_kind, err_msg
-                    )
-                    if should_retry:
-                        last_turn_tokens = None
-                        continue
-                    stop_reason = err_kind
+                    if err_kind == "tool_syntax_malformed":
+                        _, _, _, should_retry = conv.record_protocol_error_or_retry(
+                            err_kind, err_msg
+                        )
+                        if should_retry:
+                            last_turn_tokens = None
+                            continue
+                        stop_reason = err_kind
+                        break
+                    # Clean plain-text reply without tool calls: stop cleanly with
+                    # planner_completed (100% aligned with harness-v2-rl RL & rollout.py).
+                    if not observe_only and sys.stdin.isatty():
+                        ev = monitor.poll() if monitor is not None else None
+                        if ev is not None:
+                            toolkit._primitives.mark_operator_complete(
+                                success=(ev == "success")
+                            )
+                            stop_reason = f"operator_{ev}"
+                            break
+                        if confirm_active:
+                            op = (
+                                input(
+                                    "[Operator] Planner completed ('s'=mark success, "
+                                    "'f'/Enter=mark fail): "
+                                )
+                                .strip()
+                                .lower()
+                            )
+                            if op in {"s", "success"}:
+                                toolkit._primitives.mark_operator_complete(success=True)
+                                stop_reason = "operator_success"
+                                break
+                            if op in {"f", "fail", "q", "quit"}:
+                                toolkit._primitives.mark_operator_complete(
+                                    success=False
+                                )
+                                stop_reason = "operator_fail"
+                                break
+                    stop_reason = "planner_completed"
                     break
 
                 malformed_openai_call: str | None = None

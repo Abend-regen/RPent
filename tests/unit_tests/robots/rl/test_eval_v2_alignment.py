@@ -52,7 +52,7 @@ def test_registry_default_max_turns_matches_online_rl() -> None:
         "metaworld": 40,
         "real_franka": 40,
         "real_arx": 40,
-        "real_dual_arx": 50,
+        "real_dual_arx": 60,
     }
     for env_name, turns in expected.items():
         assert DEFAULT_MAX_TURNS[env_name] == turns
@@ -78,8 +78,8 @@ def test_rollout_cli_defaults_and_seed_passthrough(tmp_path: Path) -> None:
     assert args.keep_recent_thinking == 2
     assert args.preserve_opening_images is True
     assert args.temperature == pytest.approx(1.0)
-    assert args.top_p == pytest.approx(1.0)
-    assert args.top_k == -1
+    assert args.top_p == pytest.approx(0.95)
+    assert args.top_k == 20
     assert args.seed is None
     assert args.max_tokens == 8192
     assert args.context_window == 65536
@@ -213,8 +213,8 @@ def test_rollout_cli_defaults_and_seed_passthrough(tmp_path: Path) -> None:
     p_none, t_none = asyncio.run(_run_with_seed(None, tmp_path / "ep_none"))
     assert "seed" not in p_none
     assert p_none["temperature"] == pytest.approx(1.0)
-    assert p_none["top_p"] == pytest.approx(1.0)
-    assert p_none["top_k"] == -1
+    assert p_none["top_p"] == pytest.approx(0.95)
+    assert p_none["top_k"] == 20
     assert p_none["parallel_tool_calls"] is False
     assert t_none["rollout_config"]["seed"] is None
 
@@ -257,6 +257,10 @@ def test_real_franka_configs_and_cli_defaults() -> None:
     }
     dual_from_rig = convert_rig_yaml_to_rl_config(rig, mode_override="dual")
     assert dual_from_rig["inference"]["max_turns"] == 50
+    assert dual_from_rig["inference"]["max_parallel_read_calls"] == 1
+    assert dual_from_rig["inference"]["keep_messages"] == 6
+    assert dual_from_rig["inference"]["keep_recent_images"] == 2
+    assert dual_from_rig["inference"]["keep_recent_thinking"] == 2
     assert dual_from_rig["inference"]["temperature"] == pytest.approx(1.0)
     assert dual_from_rig["inference"]["top_p"] == pytest.approx(0.95)
     assert dual_from_rig["inference"]["top_k"] == 20
@@ -264,7 +268,12 @@ def test_real_franka_configs_and_cli_defaults() -> None:
 
     single_from_rig = convert_rig_yaml_to_rl_config(rig, mode_override="single")
     assert single_from_rig["inference"]["max_turns"] == 40
+    assert single_from_rig["inference"]["max_parallel_read_calls"] == 1
+    assert single_from_rig["inference"]["keep_messages"] == 6
+    assert single_from_rig["inference"]["keep_recent_images"] == 2
+    assert single_from_rig["inference"]["keep_recent_thinking"] == 2
     assert single_from_rig["inference"]["temperature"] == pytest.approx(1.0)
+    assert single_from_rig["inference"]["top_p"] == pytest.approx(0.95)
     assert single_from_rig["inference"]["top_k"] == 20
 
     rrf = _load_module(REPO_ROOT / "tools/rl/run_real_franka.py", "run_real_franka_mod")
@@ -420,6 +429,39 @@ def test_real_franka_episode_alignment_length_compaction_and_outcome(
     assert think_calls == 2  # 1 retry allowed (max_output_retries=1)
     assert outcome_mt["stop_reason"] == "tool_syntax_malformed"
     assert outcome_mt["rollout_config"]["max_turns"] == 40
+
+    # 2b) Clean plain-text completion reply stops immediately as planner_completed
+    #     with ZERO OOD plain_text_early_exit retry (aligned with harness-v2-rl RL & rollout.py).
+    plain_calls = 0
+
+    def fake_call_vlm_plain_done(client, **kwargs):
+        nonlocal plain_calls
+        plain_calls += 1
+        return {
+            "choices": [
+                {
+                    "finish_reason": "stop",
+                    "message": {
+                        "role": "assistant",
+                        "content": "<think>The cube is resting stably on the plate.</think>Task completed.",
+                        "reasoning_content": None,
+                        "tool_calls": [],
+                    },
+                }
+            ],
+            "usage": {"prompt_tokens": 520, "completion_tokens": 18},
+        }
+
+    monkeypatch.setattr(rrf, "_call_vlm", fake_call_vlm_plain_done)
+    outcome_pt = rrf.run_real_episode(
+        _base_cfg("single"),
+        task="plain text completion test",
+        dry_run=True,
+        confirm_override=False,
+    )
+    assert plain_calls == 1
+    assert outcome_pt["turns"] == 1
+    assert outcome_pt["stop_reason"] == "planner_completed"
 
     # 3) Usage-driven Stage 1 dynamic compaction + Stage 2 overflow guard
     turn_counter = 0
@@ -599,9 +641,50 @@ def test_eval_suite_v2_alignment_and_configs() -> None:
     assert sig.parameters["keep_messages"].default == 6
     assert sig.parameters["keep_recent_images"].default == 2
     assert sig.parameters["keep_recent_thinking"].default == 2
-    assert sig.parameters["top_p"].default == pytest.approx(1.0)
-    assert sig.parameters["top_k"].default == -1
+    assert sig.parameters["top_p"].default == pytest.approx(0.95)
+    assert sig.parameters["top_k"].default == 20
     assert sig.parameters["max_parallel_read_calls"].default == 1
+
+    # Single-tool EpisodeConversation must NOT pre-intercept known_mask_ids at protocol level
+    # (matching old harness-v2-rl where back_project errors return normally inside <tool_response>).
+    from robots.rl.protocol.conversation import EpisodeConversation
+
+    conv_single = EpisodeConversation(
+        system_prompt="sys",
+        user_message="usr",
+        initial_observation_text='{"step": 0, "images": [{"camera": "third_person"}]}',
+        tools=[
+            {
+                "type": "function",
+                "function": {
+                    "name": "back_project",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "mask_id": {"type": "string"},
+                            "camera": {"type": "string"},
+                            "step": {"type": "integer"},
+                        },
+                    },
+                },
+            }
+        ],
+        environment="real_franka",
+        max_parallel_read_calls=1,
+        enforce_seen_views=False,
+    )
+    conv_single.known_mask_ids["m_0_third_person_1"] = (0, "third_person")
+    err_k, err_m, parsed_b, retry_b = conv_single.validate_or_retry_batch(
+        [
+            {
+                "id": "call_0_0",
+                "name": "back_project",
+                "arguments": '{"mask_id": "m_stale_or_wrong", "camera": "wrist", "step": 0}',
+            }
+        ]
+    )
+    assert err_k is None and err_m is None and parsed_b is not None and not retry_b
+    assert conv_single.output_retries == 0
     tier1_src = (REPO_ROOT / "eval/scripts/run_tier1_eval.py").read_text(encoding="utf-8")
     assert '"--keep-messages"' in tier1_src
     assert '"--keep-recent-images"' in tier1_src

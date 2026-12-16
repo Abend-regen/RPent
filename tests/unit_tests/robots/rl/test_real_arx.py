@@ -200,7 +200,8 @@ def test_check_and_capture(station, tmp_path):
 
 
 @pytest.mark.parametrize(
-    ("arm", "model", "turns"), [("right", "v2-s80", 40), ("dual", "base", 50)]
+    ("arm", "model", "turns"),
+    [("right", "v2-s80", 40), ("dual", "base", 60), ("dual", "rua-r1-step140", 60)],
 )
 @pytest.mark.parametrize("confirm", [False, True])
 def test_v2_episode_and_operator_verdict(

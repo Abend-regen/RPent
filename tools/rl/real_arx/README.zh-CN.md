@@ -58,7 +58,7 @@ arx_eval --arm right --observe-only
 
 ## 评测
 
-正式评测另需本地可访问的 SGLang 和 SAM3 服务，参见 [Franka 评测指南](../real_franka/README.md) 的模型和 SAM3 部分。以下命令在首个动作前停止。选择 `--arm left|right|dual`。ARX5 直接复用 `run_toolkit_episode` 统一 V2 评测默认配置：`max_parallel_read_calls=1`、`max_actions_per_call=4`、`max_output_retries=1`、单臂 40 轮 / 双臂 50 轮、`temperature=1.0`、`top_p=0.95`、`top_k=20`、`seed=None`、`v2-s80` 与 `base` 均为每轮 `max_tokens=8192`，以及动态上下文压缩（`48000 / 65536`、`keep_messages=6`、`keep_recent_images=2`、`keep_recent_thinking=2`、`preserve_opening_images=True`）。
+正式评测另需本地可访问的 SGLang 和 SAM3 服务，参见 [Franka 评测指南](../real_franka/README.md) 的模型和 SAM3 部分。以下命令在首个动作前停止。选择 `--arm left|right|dual`。ARX5 直接复用 `run_toolkit_episode` 统一 `rua-r1` 评测默认配置：`max_parallel_read_calls=1`、`max_actions_per_call=4`、`max_output_retries=1`、单臂 40 轮 / 双臂 60 轮（对齐 `robodojo=60`）、`temperature=1.0`、`top_p=0.95`、`top_k=20`、`seed=None`、每轮 `max_tokens=8192`，以及动态上下文压缩（`48000 / 65536`、`keep_messages=6`、`keep_recent_images=2`、`keep_recent_thinking=2`、`preserve_opening_images=True`）。
 
 ```bash
 arx_eval --arm right --model v2-s80 --model-url http://127.0.0.1:30122/v1 \
