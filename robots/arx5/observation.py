@@ -21,7 +21,8 @@ from dataclasses import dataclass
 from functools import cached_property
 from io import BytesIO
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import Literal
+from urllib.parse import urlsplit
 
 import numpy as np
 import yaml
@@ -37,8 +38,8 @@ from pydantic import (
 )
 from scipy.spatial.transform import Rotation
 
-if TYPE_CHECKING:
-    from robots.arx5.env_client import Arx5EnvClient
+from robots.arx5.thresholds import BASELINE
+from rpent.utils.rpc import make_rpc_client
 
 Arm = Literal["left", "right"]
 Camera = Literal["head", "left_wrist", "right_wrist"]
@@ -85,6 +86,7 @@ class ArxConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
     arms: dict[Arm, ArmConfig]
+    camera_endpoint: str = Field(pattern=r"^http://127\.0\.0\.1:[1-9][0-9]{0,4}$")
     cameras: dict[Camera, CameraConfig]
     j6_to_tcp_m: tuple[float, float, float] = (0.12, 0.0, 0.0)
 
@@ -95,6 +97,9 @@ class ArxConfig(BaseModel):
             raise ValueError("Configure both arms and all three cameras")
         if len({arm.endpoint for arm in self.arms.values()}) != len(ARMS):
             raise ValueError("Each ARX arm needs a separate endpoint")
+        port = urlsplit(self.camera_endpoint).port
+        if any(urlsplit(arm.endpoint).port == port for arm in self.arms.values()):
+            raise ValueError("Expected a camera port distinct from both arm ports")
         if len({camera.serial for camera in self.cameras.values()}) != len(CAMERAS):
             raise ValueError("Each ARX camera needs a unique serial")
         if not np.isfinite(self.j6_to_tcp_m).all():
@@ -145,9 +150,15 @@ class PoseError:
 
     @property
     def within_tolerance(self) -> bool:
+        return self.within_limits(tcp_m=BASELINE.final_tcp_m)
+
+    def within_limits(self, *, tcp_m: float) -> bool:
+        """Use the requested grasp-center tolerance with fixed J6 and angle limits."""
         # Allow roundoff at inclusive limits after frame/quaternion conversion.
         return (
-            max(self.tcp_m, self.j6_m) <= 0.005 + 1e-12 and self.angle_deg <= 3 + 1e-12
+            self.tcp_m <= tcp_m + 1e-12
+            and self.j6_m <= BASELINE.final_j6_m + 1e-12
+            and self.angle_deg <= BASELINE.final_angle_deg + 1e-12
         )
 
     @classmethod
@@ -230,7 +241,7 @@ class CameraFrame:
 
 @dataclass
 class Observation:
-    """Three calibrated views and both measured J6 poses from one observation."""
+    """Selected calibrated views and both measured J6 poses from one observation."""
 
     observation_id: str
     frames: dict[Camera, CameraFrame]
@@ -264,13 +275,24 @@ class Observation:
 class SnapshotClient:
     """Read observations from the native station RPC."""
 
-    def __init__(self, config: ArxConfig, right: Arx5EnvClient):
-        self._right = right
+    def __init__(self, config: ArxConfig, views: tuple[Camera, ...] = CAMERAS):
         self._config = config
+        self._views = views
+        self._camera = make_rpc_client(config.camera_endpoint)
+
+    def close(self) -> None:
+        """Release the camera client without stopping the service."""
+        self._camera.close()
 
     def capture(self, after_s: float | None = None) -> Observation:
         """Fetch RGB-D and J6 state, with fresh frames after a completed action."""
-        sample = self._right.call("get_observation", after_s=after_s)
+        sample = self._camera.call(
+            "env.get_observation",
+            kwargs={"after_s": after_s, "views": self._views},
+            timeout_s=8,
+        )
+        if sample["views"].keys() != set(self._views):
+            raise ValueError("Unexpected camera views in ARX5 snapshot")
         for name, view in sample["views"].items():
             width, height = self._config.cameras[name].size
             view["rgb"] = _unpack_pixels(view.pop("rgb_zlib"), "u1", (height, width, 3))
@@ -300,8 +322,7 @@ def _calibrated_observation(sample: dict, config: ArxConfig) -> Observation:
     """Apply the station calibration to a single verified RGB-D and J6 observation."""
     poses = sample["poses"]
     frames = {}
-    for name in CAMERAS:
-        view = sample["views"][name]
+    for name, view in sample["views"].items():
         profile = config.cameras[name]
         w, h = profile.size
         if (

@@ -1,155 +1,78 @@
-# ARX5 real-world RL deployment and troubleshooting
+# ARX5 calibration and troubleshooting
 
-Run a Harness V2 checkpoint on one or both arms of a dual X5 2023 station. This guide follows a red cube from pickup to a blue plate and shows how to trace a missed grasp, rejected move or off-centre placement through the recorded episode.
+Use the [setup and launch instructions](../../tools/rl/real_arx/README.md) to install the two Python environments, configure the station and define `arx_eval` and `arx_edge`. The [evaluation template](configs/real_arx.example.yaml) contains the `rua-r1` defaults. Check the effective settings for each run in `experiment.json`.
 
-[Installation and configuration](../../tools/rl/real_arx/README.md) · [Franka deployment](REAL_FRANKA_GUIDE.md)
+Both modes need both arm services and a separate camera service. A snapshot pairs the requested RGB-D views with both measured J6 poses. Each command reads a fresh control token. Dual-arm actions run sequentially without inter-arm collision planning.
 
-## 1. Station layout and policy interface
+| Mode | Origin | Views | Default turns |
+|---|---|---|---|
+| `--arm left` or `--arm right` | Active mount | `third_person`, `wrist` | 40 |
+| `--arm dual` | Midpoint of mounts | `overview`, `left_wrist`, `right_wrist` | 60 |
 
-Both modes need two arm services, two SocketCAN interfaces and three RealSense RGB-D cameras on one host. The right service captures all cameras and reads both arm poses.
+ARX5 shares Franka's `run_toolkit_episode` loop. Each turn allows one tool call, up to four sequential actions in `execute_actions` and one output retry. History compaction keeps six messages, two recent images and two recent reasoning turns. A plain-text completion can end the episode as `planner_completed`. The operator judges success.
 
-| Setting | Single arm | Dual arm |
-|---|---|---|
-| Evaluator | `real_arx`, `--arm right` or `--arm left` | `real_dual_arx`, `--arm dual` |
-| General Frame origin | Active arm mount | Midpoint of the two mounts |
-| Head and wrist views | `third_person`, `wrist` | `overview`, `left_wrist`, `right_wrist` |
-| Actions | `move_to` and `set_gripper` on the selected arm | Each action specifies `arm`. Actions run in sequence without inter-arm collision planning. |
-| Default turn limit | 40 | 60 |
+The policy commands the grasp TCP in centimetres along table axes (+X forward, +Y left, +Z up). Roll, pitch and yaw use radians. The confirmation prompt shows J6 relative to the arm base in metres.
 
-Both modes use table axes (+X forward, +Y left, +Z up). The policy commands the grasp tool centre point (TCP) in centimetres and roll, pitch and yaw in radians. Calibration and SDK positions use metres. The confirmation prompt shows the base-relative J6 command, so its XYZ differs from the policy's grasp target.
+## Calibration
 
-ARX5 and Franka share the unified `rua-r1` episode loop (`run_toolkit_episode`): one tool call per turn (`max_parallel_read_calls=1`), up to four sequential actions in `execute_actions` (`max_actions_per_call=4`), and per-turn `max_output_retries=1` (with clean plain-text completion replies stopping normally as `planner_completed`). Both RL checkpoints and `base` inherit the unified evaluation decoding defaults (`temperature=1.0`, `top_p=0.95`, `top_k=20`, `seed=None`, `thinking=True`, `max_tokens=8192`) and dynamic history compaction (`context_window=65536`, `compaction_max_tokens=48000`, `keep_messages=6`, `keep_recent_images=2`, `keep_recent_thinking=2`, `preserve_opening_images=True`). The operator judges success.
-
-## 2. Prepare and start the services
-
-### 2.1 Prepare the host and model
-
-Follow the [station setup](../../tools/rl/real_arx/README.md) for Ubuntu 24.04 x86_64, the Python 3.11 evaluator, the Python 3.12 hardware environment, RLinf and the ARX5 SDK. Keep measured values in the local `station.yaml` and evaluator options in `eval.yaml`. The [station](../arx5/config/example.yaml) and [evaluation](configs/real_arx.example.yaml) templates contain examples.
-
-For model trials, use the [SGLang and SAM3 instructions](../../tools/rl/real_franka/README.md) from the Franka setup. The evaluator accepts only `http://127.0.0.1` endpoints. Forward remote services to the control host first. The example uses `Qwen3.8-27B-V2-Stage1-Step80` on port 30122 and SAM3 on 44879.
-
-From the RPent root, define these helpers in each terminal. Adjust `RIG` and the task to match the station.
-
-```bash
-export RIG="$HOME/arx5-station"
-arx_edge() {
-  PYTHONPATH="$PWD:$RIG/RLinf:$RIG/ARX5_beta" "$RIG/edge/bin/python" -m "$@"
-}
-arx_eval() {
-  RPENT_RUNS_DIR="$RIG/runs" "$RIG/eval/bin/python" -m tools.rl.run_real_arx --config "$RIG/eval.yaml" "$@"
-}
-arx_trial() {
-  arx_eval --model v2-s80 --model-url http://127.0.0.1:30122/v1 \
-    --sam3-endpoint http://127.0.0.1:44879 \
-    --task "Pick up the red cube and place it onto the blue plate." "$@"
-}
-```
-
-### 2.2 Check configuration and connect the arms
-
-Before starting hardware services, validate both the midpoint and the active mount offline. These commands open no device connections.
+Run the offline checks before connecting the hardware. After starting the read-only services, capture all three views without calling the model or SAM3.
 
 ```bash
 arx_eval --arm dual --check
 arx_eval --arm right --check
+arx_eval --arm dual --capture-only
 ```
 
-Check that the workspace is clear, an operator has access to the emergency stop and the CAN interfaces match `eval.yaml`. Starting a service connects the SDK and may change motor state. Use the same lock directory for both services. Leave motion disabled for the checks in section 3.
+Inspect `station_check.json`, `observation.json` and the first images under `$RIG/runs`. A small `max_roundtrip_error_m` verifies the inverse transform. Check physical accuracy separately.
 
-Start the left service in the first terminal.
-
-```bash
-arx_edge robots.arx5.env_server --arm left --can-port can1 --port 55283 \
-  --lock-dir "$RIG/locks"
-```
-
-Start the right service in the second terminal. It loads the camera configuration even for left-arm trials.
-
-```bash
-arx_edge robots.arx5.env_server --arm right --can-port can3 --port 59295 \
-  --lock-dir "$RIG/locks" --station-config "$RIG/station.yaml"
-```
-
-## 3. Check calibration and the first plan
-
-### 3.1 Verify the transforms
-
-Compare the offline output with physical measurements. A small `max_roundtrip_error_m` means the J6-to-TCP transform and its inverse agree. A wrong physical offset can still pass this check.
-
-| Check | Expected result |
+| Check | What to verify |
 |---|---|
-| `mounts_general_m`, `spacing_m`, `origin_m` | The mounts are more than 0.1 m apart, the left mount has higher Y, and the spacing matches the rig. `table_height_m` is the table height relative to the selected origin. |
-| `parent_from_camera` | The head transform maps optical coordinates to the table. Each wrist maps to its own J6. Compose `table_from_base @ base_from_j6 @ j6_from_camera` for the wrist view. |
-| `j6_to_tcp_m`, `jaw_axis_j6` | Measure the finger midpoint and closing direction at several openings. ARX5 uses a fixed offset for the grasp TCP only. The reported opening is a fraction of motor travel. |
+| Mounts | Compare `spacing_m` and `origin_m` with the rig. The left mount has higher Y. The table height is relative to the selected origin. |
+| Camera transforms | The head maps to the table. Each wrist maps to its own J6. Compare `table_from_base @ base_from_j6 @ j6_from_camera` with the saved wrist extrinsics. |
+| Grasp TCP | Measure `j6_to_tcp_m` and `jaw_axis_j6` at several openings. The offset is fixed. Opening reports a fraction of motor travel. |
+| Open fingertips | In `eval.yaml`, `motion.open_fingers` defaults to null. Measure from the TCP to the outer edges of the open fingertips along tool X and Y (`half_width_m`, `half_depth_m`) and to the tip along +Z (`extension_m`). Set `table_clearance_m` for the station. All four values use metres. |
 
-### 3.2 Inspect an RGB-D capture
+Check at least three non-collinear table marks near the centre and edges. Sample `array[row, col]` in `<camera>_world.npz/00.npz` away from holes and edges. Convert to policy centimetres with `100 * (point_m - origin_m)`.
 
-In a third terminal, record all three views without a model.
+- A common XY offset across marks suggests a head transform error. Check the local `station.yaml` for a correction already applied. Measure residuals again after recalibration.
+- If the error rotates with the wrist, check the camera assignment, transform direction and J6 reference.
+- Check `capture_attempts` and `depth_valid_ratio` in `<camera>_calibration.json/00.json`. By default, initial coverage below 15% on any selected view triggers up to four captures in total. A final ratio below 5% stops the run.
 
-```bash
-arx_eval --arm dual --observe-only
-```
+## Perception and placement
 
-Open the newest directory under `$RIG/runs`. Check `station_check.json`, `observation.json`, the images and `<camera>_calibration.json/00.json` against the installed cameras. Check serials in `station.yaml` and verify the view assignments, dimensions and intrinsics.
+With a model configured, `arx_eval --observe-only` stops before the first action. Compare masks, `world_xyz`, `top_z_cm` and the proposed TCP in `conversation.json` with the same step in `states.json` and the camera images.
 
-1. Measure at least three non-collinear marks near the centre and edges of the table. Read `array[row, col]` from `<camera>_world.npz/00.npz` away from holes and edges. Convert table points to policy centimetres with `100 * (point_m - origin_m)`.
-2. If the head view shows a similar XY error at every mark, check the head extrinsics in the local `station.yaml`. Applying a correction already included in an imported transform doubles the offset. After recalibration, measure the residual again before reusing an old offset. The object centre and placement checks use the new point cloud.
-3. Compare a fixed mark at several stationary wrist orientations. If the error rotates with the wrist, check the camera assignment, transform direction and J6 reference.
+| Symptom | Interpretation and action |
+|---|---|
+| Object centre shifts toward the head camera | Dense side walls can bias the median. ARX5 and Franka trim distant XY outliers and use the midpoint of the 5th and 95th percentiles on each axis across the full height range. This applies to at least 20 points with median height at least 20 mm above the table by default. Z stays at the median. Verify partial views and masks with substantial background from another angle. |
+| `geometry_warning` | Check `mask_edges` and the valid depth ratio. A clipped mask or less than 50% valid depth triggers a warning. `right` means the right edge of the selected image. |
+| A cropped dish appears off-centre | `center_method: circular_rim` fits XY from the visible rim when the arc and dish floor support it. Otherwise the visible median remains. Compare the wrist view. |
+| Fingers reach the table early | With `open_fingers` configured, a descent can be shortened before IK. The motion service checks all four tip corners at the existing trajectory samples, including turns and lateral moves. For `fingertip_table_limit`, check whether Z was adjusted or no motion was sent. Lift before turning near the table. Restart both motion services after upgrading to load this check. |
+| The load is placed too low | Account for the receiving surface and the distance from the TCP to the load bottom. Placement uses the requested TCP height without another depth capture. |
 
-Depth arrives in metres. The default `depth_range_m` keeps 0.05–5 m, rejecting saturation at 6.5535 m and 65.535 m. On the first observation, any selected view below 15% valid depth triggers another capture after 0.35 s, up to four captures total. A final ratio below 5% stops the run. Check `capture_attempts` and `depth_valid_ratio`.
+## Motion and recovery
 
-### 3.3 Inspect the first proposed action
+Check `motion_id` and `timing_ms` in `run.log` for planning, streaming and settling times. The read-only RPC `env.get_motion_progress` reports the current phase. IK preview does not check obstacles or cable clearance.
 
-```bash
-arx_trial --arm right --observe-only
-```
+| Result | What happens next |
+|---|---|
+| `ik_rejected` on approach | For a near-vertical open gripper and a reliable head mask, the evaluator previews lower hovers at 7, 6 and 5 cm above the object. The first reachable pose is a suggestion. A new command is required. |
+| `hover_orientation_restored` | An XYZ-only retry near the suggested hover reuses the previewed orientation. If `approach_orientation_missing` appears, specify the full pose. |
+| `transport_tilt` | After IK rejection during a verified lift or carry, the example tries 5°, 8°, 10° and 12° at the same XYZ with at least 3° joint margin. An explicit orientation gets a suggestion only. An implicit target at least 2 mm below the highest measured carry position restores the prior orientation, independent of the endpoint tolerance. Set `motion.transport_tilts_deg: []` for level loads. |
+| `parallel_jaw_flip` | Symmetric jaws can use a shorter equivalent turn. Only open jaws retry the other orientation on IK rejection. In-place turns with a load keep the requested orientation. Disable `parallel_jaw_symmetry` for direction-sensitive loads. |
+| `start_orientation_restored` | On an open-jaw XYZ return, the start, current and target TCP must be at least 10 cm high. Moving at least 2 cm closer and within 4 cm of the start restores orientation in one move. From 4 to 8 cm restoration is an IK fallback. |
+| `opening_differs` with `stationary_contact` | The batch can continue to a lift. Verify the object moves with the gripper. A repeated close checks the measured contact without closing again. |
+| `blocked` | The arm stopped short. Contact is unconfirmed. The batch stops. A repeat farther along the same path with the same token sends no motion. Replan from the measured pose. |
+| `max_steps`, `gripper_timeout` or `contact_changed` | The batch stops and the episode can continue. Check the pose, opening and images first. |
+| Lift after release fails IK | With unchanged orientation and token, a near-vertical retreat can get a half- or quarter-height suggestion. The evaluator waits for a new command. |
+| `execution_unknown` | Motion is disabled. Inspect the arm, controller and load before deciding how to recover. Avoid replaying the command. |
 
-With a model URL, `--observe-only` allows perception calls and stops before the first action batch. In `conversation.json`, compare the cube and plate masks, `world_xyz`, `top_z_cm` and the proposed TCP pose. Check the physical clearance above the object and the plate rim.
+For `not_reached`, compare `initial`, `before_ack` and `after_ack` in the log. The default recheck limits are 8 mm at the TCP, 5 mm at J6 and 3° of rotation. The arm must be stationary and the grip stable. A verified move reports `completed_within_tolerance` without replay.
 
-## 4. Run a trial and reset
+With `hold_sent=True`, the controller replaced a pending goal with the measured joints and sampled the wrist after the hold took effect. The arm may still be short of the goal. Check the logged error if acknowledgement fails.
 
-Restart each participating arm service with `--enable-motion`. Add `--enable-joint-home` if you plan to preview or execute a joint reset. For a single-arm trial, leave the other service running. Use per-command confirmation for the first trial.
+## End the episode and reset
 
-```bash
-arx_trial --arm right --confirm
-```
+Mark success with `s` or failure with `f` at the operator prompt. Without a verdict the policy can start another pickup. Check `outcome.json`.
 
-- **Command confirmation.** At `[CONFIRM ARX5]`, Enter executes the displayed command and `n` cancels the trial. At `[Operator]`, Enter continues, `s` records success and `f` records failure. With `--no-confirm`, type `s` or `f` followed by Enter in the terminal.
-- **Result.** Check `success` and `stop_reason` in `outcome.json`. The policy can start another pickup if the operator has yet to mark success. `Ctrl+C` during the episode records `keyboard_interrupt` as unsuccessful.
-- **Other arms and checkpoints.** Use `--arm left` or `--arm dual` with a task and workspace suitable for those arms. For `Qwen3.8-27B-Base`, change the helper to `--model base` and the matching model URL, for example port 30100.
-
-To preview a return to the measured `home_joints_rad`, use the reset tool separately.
-
-```bash
-arx_edge robots.arx5.reset --config "$RIG/station.yaml" --arm right
-```
-
-For two arms use `--arm both` on the reset tool. Inspect the grasp and path before adding `--execute`. The reset opens the gripper before moving home. A policy return to the starting TCP pose can end at different joint angles.
-
-## 5. Troubleshoot a recorded trial
-
-Match the action and result in `conversation.json` to the same step in `states.json`, the camera images and `run.log`. Compare a requested TCP with measured feedback in the same frame. A small tracking error can coexist with a large error in the target itself.
-
-### 5.1 Perception and placement
-
-| Symptom | Evidence or cause | Current handling and operator check |
-|---|---|---|
-| The cube is offset along X | The oblique head view includes the front wall. Its points pull the visible median toward the camera. | For a cube, `segment` and `back_project` report the per-axis median of the visible points. Check a second view and the reference marks before changing global calibration. |
-| `not_found` or `geometry_warning` | Check the task colour, segmentation mask and `mask_edges`. `right` denotes the right edge of the selected image. | Edge contact or less than 50% valid mask depth adds a warning. Inspect a second view or move the target fully into view before retrying. |
-| The cube lands near the plate rim | Cropping makes the visible median shift inward. In one replay the head estimate changed from (21.23, 17.24) to (16.90, 13.71) cm. The wrist estimate was (17.46, 13.38) cm. | For an unfiltered shallow dish mask, `center_method` reports `circular_rim` when the visible arc and nearby floor support a circle fit. Only XY changes. If the fit fails, the visible median remains. Use these coordinates only for that scene. |
-| The requested descent is too deep | The plate surface and the TCP differ by the distance from the fingers to the bottom of the load. | For a verified top-down grasp, the evaluator estimates this distance from the exposed pickup surface. It raises a low target to the receiving surface plus that distance and 4 mm of clearance. Look for `placement_z_adjusted`. |
-| `placement_depth_unverified` | Check `pickup_m` and `placement_m` in the log, the approach angle, grip stability and XY alignment. | The batch stops before descent if verification fails or the required increase exceeds 3 cm. For a target within 8 mm of a cropped dish’s fitted centre, the evaluator can compare a visible patch within 2 cm of the target in the initial and current frames. The heights must agree within 4 mm. Inspect both surfaces before replanning. |
-
-### 5.2 Motion and recovery
-
-| Symptom | Evidence or cause | Current handling and operator check |
-|---|---|---|
-| `ik_rejected` above the cube | A high hover can be unreachable even when the grasp is reachable. Check the rejected path segment. | For a downward approach with open jaws with a reliable matching head mask, the evaluator previews lower targets 7, 6 and 5 cm above the top. The first feasible pose is a suggestion. A new request still needs path preview and any configured confirmation. IK does not check obstacle clearance. |
-| The wrist stays tilted on retry | The retry supplied XYZ alone after a successful hover preview. | With matching observation and control token, a retry within 8 mm in XY and Z can reuse the suggested orientation (`hover_orientation_restored`). If `approach_orientation_missing` appears, specify the full pose. |
-| The wrist turns nearly 180° or barely turns | Parallel jaws allow two equivalent finger orientations. In one transport replay, selecting the nearer pose reduced a requested 178.93° turn to 1.80°. | `parallel_jaw_flip` identifies the alternative. Only open jaws can try the other branch after IK rejection. Confirmed transport uses the preferred pose and preserves deliberate in-place turns. Set `parallel_jaw_symmetry: false` for direction-sensitive loads. |
-| Return translation and rotation happen separately | An XYZ-only waypoint normally retains the current orientation. | With the jaws open, the start, current and target TCP positions must all be at least 10 cm above the table. If the target is at least 2 cm closer to the start and within 4 cm of it, `start_orientation_restored` combines both in one move. From 4 to 8 cm it tries restoration only after IK rejection. An explicit orientation takes priority. |
-| Closing returns `partial` with `blocked` | The gripper stopped before full closure. | Check the wrist image, opening and object movement during lift. Stationary contact alone cannot establish a successful grasp. |
-| `not_reached` despite a small error | The controller timed out after sending a move. | Eligible travel moves use stationary feedback before and after acknowledgement without resending the move. Look for `completed_within_tolerance`. Loaded descents keep their normal checks. |
-| `execution_unknown` or the controller is unavailable | Command completion cannot be established. | Further motion is disabled. Inspect the controller, arm and load before deciding how to recover. Avoid replaying the last command blindly. |
-
-See the [operating limits and retry conditions](../../tools/rl/real_arx/README.md#grasp-orientation-and-inverse-kinematics) for the exact thresholds. For `response_truncated` or a missing `ninja` executable, check the response budget and [model server environment](../../tools/rl/real_franka/README.md).
+Returning to the initial TCP pose can leave different joint angles. Preview joint home with `arx_edge robots.arx5.reset --config "$RIG/station.yaml" --arm both`. Inspect both paths before adding `--execute`, which opens the grippers first. The 1° encoder allowance applies only to the measured starting joints. A home timeout requires all joints within 2°, open jaws and the original 5 mm TCP and J6 and 3° orientation limits.

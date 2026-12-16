@@ -46,6 +46,7 @@ from robots.rl.envs.real_franka_common import (
     tcp_to_o_t_ee_pose,
     wrench_exceeds_limit,
 )
+from robots.rl.envs.real_perception import TabletopPerception
 from robots.rl.envs.servo import (
     CartesianServoMixin,
     ControlConfig,
@@ -53,12 +54,11 @@ from robots.rl.envs.servo import (
     _clip_norm,
 )
 from robots.rl.geometry import Coordinates, rpy_of
-from robots.rl.perception import RecordedPerception
 from robots.rl.sim2real import Sim2RealPerturbationConfig
 from rpent.tools import ToolResult
 
 
-class RealFrankaRLPrimitives(CartesianServoMixin, RecordedPerception):
+class RealFrankaRLPrimitives(CartesianServoMixin, TabletopPerception):
     """Single-arm physical Franka adapter matching the unified RL-v2 contract."""
 
     cameras = ("third_person", "wrist")

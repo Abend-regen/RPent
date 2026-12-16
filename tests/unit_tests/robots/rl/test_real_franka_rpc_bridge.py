@@ -514,7 +514,7 @@ def test_parse_inline_qwen35_and_json_tool_calls():
 
 
 @pytest.mark.parametrize("mode", ["single", "dual"])
-def test_sloped_surface_uses_visible_median_for_masks_and_boxes(mode):
+def test_sloped_surface_uses_full_extent_for_masks_and_boxes(mode):
     # The high end is far from the middle. The last column contains depth outliers.
     row, col = np.indices((21, 41))
     world = np.stack(
@@ -549,7 +549,8 @@ def test_sloped_surface_uses_visible_median_for_masks_and_boxes(mode):
             )
 
 
-def test_oblique_cube_and_flat_plate_use_filtered_medians():
+@pytest.mark.parametrize("mode", ["single", "dual"])
+def test_oblique_cube_uses_full_extent_and_flat_plate_keeps_median(mode):
     # Simulate a 5cm orange cube [X in 0.44..0.49, Y in 0.05..0.10, Z in -0.06..-0.01]
     # viewed obliquely from X < 0 so 1600 points lie on the front X=0.441 vertical wall
     # and 1400 points lie across the top Z=-0.011 horizontal face.
@@ -581,18 +582,29 @@ def test_oblique_cube_and_flat_plate_use_filtered_medians():
             rng.uniform(-0.059, -0.050, 800),
         ]
     )
-    cfg = {"mode": "single", "table_height_above_base_m": -0.060}
+    cfg = {
+        "mode": mode,
+        "table_height_above_base_m": -0.060,
+        "table_height_in_right_base_m": -0.060,
+        "t_right_from_left": {"xyz": [0, 0.6, 0.04], "quat_xyzw": [0, 0, 0, 1]},
+    }
+    cube_xy = np.percentile(cube_pts[:, :2], [5, 95], axis=0).mean(axis=0)
+    assert abs(cube_xy[0] - 0.465) < 0.005
     with closing(build_toolkit_from_config(cfg, task="offline", dry_run=True)) as tk:
         cameras = tk._primitives.latest_snapshot.cameras
+        camera = "overview" if mode == "dual" else "third_person"
         for points, expected in (
-            (cube_pts, cube_median),
+            (cube_pts, np.r_[cube_xy, cube_median[2]]),
             (plate_pts, np.median(plate_pts, axis=0)),
         ):
             world = points.reshape(-1, 40, 3)
-            cameras["third_person"] = CameraCapture(None, None, world)
+            cameras[camera] = CameraCapture(None, None, world)
             result = tk.execute_tool(
-                "back_project", {"step": 0, "box": [0, 0, *world.shape[:2]]}
+                "back_project",
+                {"camera": camera, "step": 0, "box": [0, 0, *world.shape[:2]]},
             )
+            if mode == "dual":
+                expected = expected - [0, 0.30, 0.02]
             np.testing.assert_allclose(
                 result.data["world_xyz"], expected * 100, atol=0.01
             )
