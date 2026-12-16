@@ -423,11 +423,33 @@ for raw in sys.stdin:
 def test_tier1_codex_orchestrator_defaults_and_env_specs():
     parser = ct1.build_parser()
     defaults = parser.parse_args([])
+    assert defaults.model_name == "gpt-6-astra"
     assert defaults.effort == "xhigh"
     assert defaults.max_output_tokens == 8192
-    assert list(defaults.envs) == ["liberopro", "robotwin", "robolab", "robodojo", "robouniverse"]
+    assert defaults.max_parallel_read_calls == 1
+    assert list(defaults.envs) == [
+        "libero",
+        "liberopro",
+        "metaworld",
+        "maniskill",
+        "robopaint",
+        "robotwin",
+        "robolab",
+        "robodojo",
+        "robouniverse",
+    ]
 
-    assert sum(int(spec["expected"]) for spec in ct1.ENV_SPECS.values()) == 1940
+    assert sum(int(spec["expected"]) for spec in ct1.ENV_SPECS.values()) == 2465
+    assert ct1.ENV_SPECS["libero"]["pool_group"] == ct1.ENV_SPECS["liberopro"]["pool_group"] == "libero"
+    assert ct1.ENV_SPECS["robotwin"]["min_valid"] == 249
+    assert "http://127.0.0.1:28569/health" in ct1.ENV_SPECS["robopaint"]["extra_health_urls"]
     for env_name, spec in ct1.ENV_SPECS.items():
         assert int(spec["max_turns"]) == default_max_turns(spec["sim_key"]), env_name
+
+    rollout_defaults = cr._build_parser().parse_args(
+        ["--sim-url", "http://127.0.0.1:28561", "--tasks-jsonl", "x.jsonl", "--output-dir", "out"]
+    )
+    assert rollout_defaults.max_parallel_read_calls == 1
+    assert rollout_defaults.max_output_tokens == 8192
+    assert rollout_defaults.effort == "xhigh"
 

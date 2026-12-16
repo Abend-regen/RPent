@@ -14,7 +14,7 @@ Key RPent workflow parity invariants:
   ``dynamicTools``.
 - Enforces the strict RPent 3-tier tool protocol inside ``item/tool/call``:
   at most 1 ``execute_actions`` / ``view_env`` alone per model step, or up to
-  ``max_parallel_read_calls`` (default 8) parallel ``segment`` / ``back_project`` calls;
+  ``max_parallel_read_calls`` (default 1, strict single-tool rua-r1 workflow) parallel ``segment`` / ``back_project`` calls;
   reuses ``validate_tool_calls_batch`` (JSON schema, ``max_actions_per_call=4``,
   ``seen_views`` with ``33a11aa`` latest text-only ``segment`` relaxation, ``known_mask_ids``).
 - Enforces single-turn output token truncation (default ``--max-output-tokens 8192``,
