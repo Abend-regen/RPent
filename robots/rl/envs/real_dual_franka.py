@@ -45,16 +45,16 @@ from robots.rl.envs.real_franka_common import (
     tcp_to_o_t_ee_pose,
     wrench_exceeds_limit,
 )
+from robots.rl.envs.real_perception import TabletopPerception
 from robots.rl.envs.servo import _clip_norm
 from robots.rl.geometry import rpy_of
-from robots.rl.perception import RecordedPerception
 from robots.rl.sim2real import Sim2RealPerturbationConfig
 from rpent.tools import ToolResult
 
 ArmSide = Literal["left", "right"]
 
 
-class RealDualFrankaRLPrimitives(RecordedPerception):
+class RealDualFrankaRLPrimitives(TabletopPerception):
     """Dual-arm physical Franka + Robotiq 2F-85 adapter (3x RealSense RGB-D)."""
 
     cameras = ("overview", "left_wrist", "right_wrist")

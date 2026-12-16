@@ -44,7 +44,7 @@ With a model configured, `arx_eval --observe-only` stops before the first action
 
 | Symptom | Interpretation and action |
 |---|---|
-| Object centre shifts toward the head camera | Visible side walls can bias the median. Check a second view and reference marks before changing calibration. |
+| Object centre shifts toward the head camera | Dense side walls can bias the median. ARX5 and Franka trim distant XY outliers and use the midpoint of the 5th and 95th percentiles on each axis across the full height range. This applies to at least 20 points with median height at least 20 mm above the table by default. Z stays at the median. Verify partial views and masks with substantial background from another angle. |
 | `geometry_warning` | Check `mask_edges` and the valid depth ratio. A clipped mask or less than 50% valid depth triggers a warning. `right` means the right edge of the selected image. |
 | A cropped dish appears off-centre | `center_method: circular_rim` fits XY from the visible rim when the arc and dish floor support it. Otherwise the visible median remains. Compare the wrist view. |
 | Fingers reach the table early | With `open_fingers` configured, a descent can be shortened before IK. The motion service checks all four tip corners at the existing trajectory samples, including turns and lateral moves. For `fingertip_table_limit`, check whether Z was adjusted or no motion was sent. Lift before turning near the table. Restart both motion services after upgrading to load this check. |

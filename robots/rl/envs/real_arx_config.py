@@ -45,7 +45,7 @@ class _Perception(_Settings):
     warmup_delay_s: float = Field(ge=0)
     warmup_target_ratio: float = Field(gt=0, le=1)
     warmup_min_ratio: float = Field(gt=0, le=1)
-    top_center_min_height_m: PositiveFloat
+    center_min_height_m: PositiveFloat
     circular_rim: bool
     rim_min_radius_m: PositiveFloat
     rim_min_arc_deg: float = Field(gt=0, le=360)

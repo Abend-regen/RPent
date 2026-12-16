@@ -844,18 +844,22 @@ def test_contact_and_partial_batch_recovery(station, monkeypatch, case):
 
 
 @pytest.mark.parametrize("arm", ["right", "dual"])
-@pytest.mark.parametrize("base_depth", [0.03, 0.008])
-def test_tabletop_center_uses_visible_median_at_both_heights(station, arm, base_depth):
+@pytest.mark.parametrize(
+    ("base_depth", "expected_x_cm"), [(0.03, -0.39), (0.008, -0.192)]
+)
+def test_tabletop_center_keeps_low_plate_and_corrects_tall_object(
+    station, arm, base_depth, expected_x_cm
+):
     config, calls, views, _ = station
     depth = np.zeros((48, 64), dtype="<f4")
     # This synthetic camera sits at table height, only 8 mm from the lowest points.
     settings = yaml.safe_load(config.read_text())
     settings["depth_range_m"] = {"head": [0.005, 5.0]}
     config.write_text(yaml.safe_dump(settings))
+    # Tall case: X spans -1.26 to 0.48 cm at P5/P95. The visible median
+    # is -0.60 cm and the upper surface alone is centred at 0 cm.
     depth[20:29, 10:26] = base_depth
     depth[20:29, 27:38] = base_depth + 0.03
-    rows, cols = np.nonzero(depth)
-    expected_x_cm = np.median((cols - 32) * depth[rows, cols] / 50) * 100
     views["head"]["depth_m_zlib"] = np.frombuffer(zlib.compress(depth.tobytes()), "u1")
     dual = arm == "dual"
     with _episode(config, arm, allow_motion=False) as (_, tk):
@@ -872,6 +876,26 @@ def test_tabletop_center_uses_visible_median_at_both_heights(station, arm, base_
             result.data["world_xyz"],
             [expected_x_cm, 0 if dual else 30, 100 * base_depth - 18],
             atol=0.01,
+        )
+    assert not calls
+
+
+@pytest.mark.parametrize("background", [False, True])
+def test_sloped_mask_uses_full_xy_extent_and_median_z(station, background):
+    from robots.rl.envs.real_arx import RealArxRLPrimitives
+
+    config, calls, _, _ = station
+    # A 10 cm slope rises 4 cm along X. Its high edge is far from its centre.
+    x, y = np.mgrid[-0.05:0.05:101j, -0.04:0.04:81j]
+    samples = np.stack([x, y, 0.10 + 0.4 * x], axis=-1).reshape(-1, 3)
+    if background:
+        # More than 5% distant points would move the unfiltered P95.
+        samples = np.vstack([samples, np.tile([0.22, 0, 0], (600, 1))])
+    with closing(ArxStation(config, "right", "task")) as env:
+        prim = RealArxRLPrimitives(env=env, check_cancelled=lambda: None)
+        _, center = prim._mask_surface_sample(samples, {})
+        np.testing.assert_allclose(
+            center, [0, 0.30, np.median(samples[:, 2]) - 0.18], atol=1e-6
         )
     assert not calls
 

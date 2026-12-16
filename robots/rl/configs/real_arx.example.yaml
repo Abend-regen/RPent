@@ -34,7 +34,8 @@ perception:
   warmup_delay_s: 0.35
   warmup_target_ratio: 0.15
   warmup_min_ratio: 0.05
-  top_center_min_height_m: 0.020
+  # Minimum median height above the table for the full-cloud XY midpoint.
+  center_min_height_m: 0.020
   circular_rim: true
   rim_min_radius_m: 0.040
   rim_min_arc_deg: 115

@@ -27,8 +27,9 @@ from robots.arx5.observation import PoseError, pose_matrix
 from robots.arx5.thresholds import BASELINE
 from robots.rl.envs.real_arx_rpc import ArxStation
 from robots.rl.envs.real_franka_common import resolve_parallel_jaw_orientation
+from robots.rl.envs.real_perception import TabletopPerception
 from robots.rl.geometry import rpy_of, surface_geometry
-from robots.rl.perception import CameraCapture, RecordedPerception
+from robots.rl.perception import CameraCapture
 from rpent.tools import ToolResult
 from rpent.utils.logging import get_logger
 
@@ -67,7 +68,7 @@ class _Transport:
     peak_z: float
 
 
-class RealArxRLPrimitives(RecordedPerception):
+class RealArxRLPrimitives(TabletopPerception):
     """Use the same station for either active arm or a dual-arm episode."""
 
     def __init__(
@@ -83,6 +84,7 @@ class RealArxRLPrimitives(RecordedPerception):
         self.cameras = tuple(env.views)
         self.coordinates = env.coordinates
         self.perception = env.perception
+        self.center_min_height_m = env.perception.center_min_height_m
         self.motion = env.motion
         self._confirm_move_fn = confirm_move_fn
         self._done = False
@@ -131,7 +133,7 @@ class RealArxRLPrimitives(RecordedPerception):
             or center is None
             or table_z is None
             or not self.perception.circular_rim
-            or not 0 <= center[2] - table_z < self.perception.top_center_min_height_m
+            or not 0 <= center[2] - table_z < self.center_min_height_m
             or len(points) < 100
         ):
             return points, center
